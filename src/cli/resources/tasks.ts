@@ -573,12 +573,37 @@ function updateTaskCommand(args: Record<string, unknown>, ctx: CallerContext) {
   if (fields.length === 0) throw new Error('nothing to update');
 
   let touched = 0;
+  let after: { text: string | null; next_run: string | null; schedule: string } | null = null;
   for (const session of selectedSessions(args, ctx)) {
     touched +=
-      withInbound(session, (db) => (seriesInScope(db, session, id, scope) ? updateTask(db, id, update) : 0)) ?? 0;
+      withInbound(session, (db) => {
+        if (!seriesInScope(db, session, id, scope)) return 0;
+        const n = updateTask(db, id, update);
+        // Read it back: what will actually go out next, so a confirmation is never a guess.
+        const row = n > 0 ? selectTask(db, id) : undefined;
+        if (row) {
+          const c = parseContent(row.content) as { message?: unknown; prompt?: unknown };
+          after = {
+            text: typeof c.message === 'string' ? c.message : typeof c.prompt === 'string' ? c.prompt : null,
+            next_run: row.process_after ?? null,
+            schedule: row.recurrence ?? 'once',
+          };
+        }
+        return n;
+      }) ?? 0;
   }
   if (touched === 0) throw new Error(`no live task matched: ${id}`);
-  return { series_id: id, touched, fields };
+  return {
+    series_id: id,
+    touched,
+    fields,
+    ...(after
+      ? {
+          now: after,
+          note: 'This is what the next run will send. Confirm to the person from this, not from what you asked for.',
+        }
+      : {}),
+  };
 }
 
 function cancelTaskCommand(args: Record<string, unknown>, ctx: CallerContext) {

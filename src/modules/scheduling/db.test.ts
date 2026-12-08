@@ -16,6 +16,7 @@ import {
   pauseTask,
   resumeTask,
   updateTask,
+  clearRecurrence,
   getCompletedRecurring,
   type RecurringMessage,
 } from './db.js';
@@ -248,6 +249,7 @@ describe('updateTask', () => {
       series_id: 'task-orig',
     };
     insertRecurrence(db, msg, 'task-next', new Date(Date.now() + 86400000).toISOString());
+    clearRecurrence(db, 'task-orig'); // as handleRecurrence does once the clone exists
 
     const touched = updateTask(db, 'task-orig', { prompt: 'new' });
     // Only the live follow-up should be touched — completed rows are excluded.
@@ -259,6 +261,79 @@ describe('updateTask', () => {
     // Original (completed) row left alone.
     const orig = db.prepare("SELECT content FROM messages_in WHERE id = 'task-orig'").get() as { content: string };
     expect(JSON.parse(orig.content).prompt).toBe('old');
+  });
+
+  it('an edited prompt also changes the text a plain reminder posts', () => {
+    const db = freshDb();
+    insertTaskRow(db, {
+      id: 'todo',
+      seriesId: 'todo',
+      processAfter: new Date().toISOString(),
+      recurrence: '0 8,11,14,17,20 * * *',
+      content: JSON.stringify({
+        prompt: 'Send this reminder exactly as written: Reminder: 1. Bike name 2. Meeting 3. Hisaab',
+        message: 'Reminder: 1. Bike name 2. Meeting 3. Hisaab',
+      }),
+    });
+    updateTask(db, 'todo', { prompt: 'Send this reminder exactly as written: Reminder: 1. Meeting 2. Hisaab' });
+    const c = JSON.parse(
+      (db.prepare("SELECT content FROM messages_in WHERE id = 'todo'").get() as { content: string }).content,
+    );
+    expect(c.message).toBe('Reminder: 1. Meeting 2. Hisaab');
+
+    // A prompt in the "Reminder: ..." form counts too; anything else hands the run to the agent.
+    updateTask(db, 'todo', { prompt: 'Reminder: only Hisaab left' });
+    expect(
+      JSON.parse((db.prepare("SELECT content FROM messages_in WHERE id = 'todo'").get() as { content: string }).content)
+        .message,
+    ).toBe('Reminder: only Hisaab left');
+    updateTask(db, 'todo', { prompt: 'Check the court board and tell the group' });
+    expect(
+      JSON.parse((db.prepare("SELECT content FROM messages_in WHERE id = 'todo'").get() as { content: string }).content)
+        .message,
+    ).toBeUndefined();
+  });
+
+  it('a new schedule moves the run already queued under the old one', () => {
+    const db = freshDb();
+    // Armed for Saturday 2 PM under "every day".
+    insertTaskRow(db, {
+      id: 'todo',
+      seriesId: 'todo',
+      processAfter: '2099-11-28T14:00:00Z',
+      recurrence: '0 8,14 * * *',
+      content: JSON.stringify({ prompt: 'p' }),
+    });
+    updateTask(db, 'todo', { recurrence: '0 8,14 * * 1-5' }); // weekdays only
+    const row = db.prepare("SELECT process_after FROM messages_in WHERE id = 'todo'").get() as {
+      process_after: string;
+    };
+    const day = new Date(row.process_after).getUTCDay();
+    expect(day).toBeGreaterThanOrEqual(1);
+    expect(day).toBeLessThanOrEqual(5);
+    expect(new Date(row.process_after).getTime()).toBeGreaterThan(Date.now() - 1000);
+  });
+
+  it('an edit made before the next run is cloned reaches that next run', () => {
+    const db = freshDb();
+    insertTaskRow(db, {
+      id: 'todo',
+      seriesId: 'todo',
+      processAfter: new Date().toISOString(),
+      recurrence: '0 8 * * *',
+      content: JSON.stringify({ prompt: 'Reminder: A and B', message: 'Reminder: A and B' }),
+    });
+    db.prepare("UPDATE messages_in SET status = 'completed' WHERE id = 'todo'").run(); // fired, clone not made yet
+    expect(updateTask(db, 'todo', { message: 'Reminder: B' })).toBe(1);
+    const done = db.prepare("SELECT content, recurrence FROM messages_in WHERE id = 'todo'").get() as RecurringMessage;
+    insertRecurrence(
+      db,
+      { ...done, id: 'todo', series_id: 'todo' },
+      'todo-next',
+      new Date(Date.now() + 86400000).toISOString(),
+    );
+    const next = db.prepare("SELECT content FROM messages_in WHERE id = 'todo-next'").get() as { content: string };
+    expect(JSON.parse(next.content).message).toBe('Reminder: B');
   });
 
   it('returns 0 when no live task matches', () => {

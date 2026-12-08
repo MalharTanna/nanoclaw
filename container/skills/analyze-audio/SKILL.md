@@ -49,10 +49,15 @@ member explicitly asked for a transcript.
 
 - Works in any wired group or DM; members summon you the normal way (say "miro" with the
   voice note).
-- Languages are auto-detected: English and Indian languages (Hindi, Gujarati, Marathi,
-  Bengali, Tamil, Telugu, Kannada, Malayalam, Punjabi). If the transcript came out in the
-  wrong language or script, run it again with the language forced, e.g.
-  `WHISPER_LANG=ta transcribe-audio.sh <file>` (hi, gu, mr, bn, ta, te, kn, ml, pa).
-  Odia speech is not supported by the transcriber: say so and ask for a text summary.
-  If a transcript looks garbled, the audio may be very noisy; say so rather than guessing.
+- Languages: the script tries auto-detection first and, if that comes out garbled,
+  tries again with Gujarati, Hindi and English forced, keeping the best. Its line says
+  which language it used and whether the result is `clear` or `unclear`.
+- **Never blame the recording first.** Most "garbled" results are a wrong-language guess,
+  not a bad recording. If the transcript is `unclear`, read it anyway: work out what
+  you can and confirm it in one short line ("You want a reminder at 11 PM for the card
+  payment, right?"). Only when the script says `empty` ask them to type it or resend.
+- If the person says the audio is clear, believe them: run it again with their language
+  forced, e.g. `WHISPER_LANG=gu sh transcribe-audio.sh <file>` (hi, gu, mr, bn, ta,
+  te, kn, ml, pa), before answering.
+- Odia speech is not supported by the transcriber: say so and ask for a text summary.
 - For video (with or without sound), use the `analyze-video` skill instead.

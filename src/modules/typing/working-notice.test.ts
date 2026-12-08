@@ -13,7 +13,9 @@ vi.mock('../../config.js', async () => {
   return { ...actual, DATA_DIR: '/tmp/nanoclaw-test-working-notice' };
 });
 
-import { heartbeatPath } from '../../session-manager.js';
+import Database from 'better-sqlite3';
+
+import { heartbeatPath, initSessionFolder, outboundDbPath } from '../../session-manager.js';
 import {
   WORKING_NOTICE_AFTER_MS,
   WORKING_NOTICE_TEXT,
@@ -47,6 +49,7 @@ function beat(): void {
 }
 
 beforeEach(() => {
+  fs.rmSync('/tmp/nanoclaw-test-working-notice', { recursive: true, force: true });
   vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'Date'] });
 });
 
@@ -99,6 +102,21 @@ describe('working notice', () => {
   it('is only for WhatsApp', async () => {
     const sent = capture();
     startTypingRefresh('sess-1', 'ag-1', 'web', 'web:abc', null);
+    await workFor(WORKING_NOTICE_AFTER_MS + 2000);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('is not sent when the reply is already written and only waiting to be delivered', async () => {
+    const sent = capture();
+    initSessionFolder('ag-1', 'sess-1');
+    const out = new Database(outboundDbPath('ag-1', 'sess-1'));
+    out
+      .prepare(
+        `INSERT INTO messages_out (id, timestamp, kind, platform_id, channel_type, content) VALUES ('out-1', datetime('now'), 'chat', 'wa:123@g.us', 'whatsapp', ?)`,
+      )
+      .run(JSON.stringify({ text: 'Here is the answer' }));
+    out.close();
+    startTypingRefresh('sess-1', 'ag-1', 'whatsapp', 'wa:123@g.us', null);
     await workFor(WORKING_NOTICE_AFTER_MS + 2000);
     expect(sent).toHaveLength(0);
   });

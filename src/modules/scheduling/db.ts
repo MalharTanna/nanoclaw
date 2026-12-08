@@ -11,8 +11,11 @@
  * the agent remembers, missing the live next occurrence.
  */
 import type Database from 'better-sqlite3';
+import { CronExpressionParser } from 'cron-parser';
 
+import { TIMEZONE } from '../../config.js';
 import { nextEvenSeq } from '../../db/session-db.js';
+import { plainReminderText } from './create.js';
 
 /**
  * Insert one pending task occurrence. `seriesId` is the series join key — equal
@@ -82,9 +85,31 @@ export function deleteTask(db: Database.Database, taskId: string): number {
     .changes;
 }
 
+const PLAIN_PROMPT_PREFIX = 'Send this reminder exactly as written: ';
+
 /** The prompt a plain reminder carries, for the rare run that reaches the agent. */
 export function plainReminderPrompt(message: string): string {
-  return `Send this reminder exactly as written: ${message}`;
+  return `${PLAIN_PROMPT_PREFIX}${message}`;
+}
+
+/**
+ * The text a plain reminder should post once its prompt is changed: the prompt
+ * in either plain form ("Send this reminder exactly as written: ..." or
+ * "Reminder: ..."), else null (the task now needs the agent).
+ */
+function messageFromPrompt(prompt: string, script: string | null | undefined): string | null {
+  const p = prompt.trim();
+  if (p.startsWith(PLAIN_PROMPT_PREFIX)) return p.slice(PLAIN_PROMPT_PREFIX.length).trim() || null;
+  return plainReminderText(p, script);
+}
+
+/** The next time a cron expression fires after `from`, in the install's time zone. */
+function nextCronRun(recurrence: string, from: Date): string | null {
+  try {
+    return CronExpressionParser.parse(recurrence, { tz: TIMEZONE, currentDate: from }).next().toDate().toISOString();
+  } catch {
+    return null;
+  }
 }
 
 export interface TaskUpdate {
@@ -101,12 +126,17 @@ export interface TaskUpdate {
 // occurrence of a recurring task is updated, not just the completed row the
 // agent last saw. Returns the number of rows touched.
 export function updateTask(db: Database.Database, taskId: string, update: TaskUpdate): number {
+  // Live rows, plus a just-finished run still waiting to be cloned into the next one
+  // (completed with its recurrence set): the clone copies that row, so it must carry the edit.
   const rows = db
     .prepare(
-      "SELECT id, content FROM messages_in WHERE (id = ? OR series_id = ?) AND kind = 'task' AND status IN ('pending', 'paused')",
+      `SELECT id, content, status FROM messages_in
+        WHERE (id = ? OR series_id = ?) AND kind = 'task'
+          AND (status IN ('pending', 'paused') OR (status IN ('completed', 'failed') AND recurrence IS NOT NULL))`,
     )
-    .all(taskId, taskId) as Array<{ id: string; content: string }>;
+    .all(taskId, taskId) as Array<{ id: string; content: string; status: string }>;
 
+  const live = rows.filter((r) => r.status === 'pending' || r.status === 'paused').length;
   if (rows.length === 0) return 0;
 
   const setProcessAfter = update.processAfter !== undefined;
@@ -118,24 +148,43 @@ export function updateTask(db: Database.Database, taskId: string, update: TaskUp
       let content = row.content;
       if (mergeContent) {
         const parsed = JSON.parse(row.content) as Record<string, unknown>;
+        if (update.script !== undefined) parsed.script = update.script;
         if (update.message !== undefined) {
           parsed.message = update.message;
           parsed.prompt = update.prompt ?? plainReminderPrompt(update.message);
-        } else if (update.prompt !== undefined) parsed.prompt = update.prompt;
-        if (update.script !== undefined) parsed.script = update.script;
+        } else if (update.prompt !== undefined) {
+          parsed.prompt = update.prompt;
+          // A plain reminder posts its `message`, not its prompt: keep the two in step,
+          // or the old text keeps going out while the agent believes it changed it.
+          if (typeof parsed.message === 'string') {
+            const text = messageFromPrompt(update.prompt, parsed.script as string | null | undefined);
+            if (text) parsed.message = text;
+            else delete parsed.message; // no longer a plain reminder: the agent runs it
+          }
+        }
         content = JSON.stringify(parsed);
       }
 
       // Build SET clause dynamically so callers can update fields independently.
       const sets: string[] = ['content = ?'];
       const params: unknown[] = [content];
-      if (setProcessAfter) {
+      const finished = row.status === 'completed' || row.status === 'failed';
+      if (setProcessAfter && !finished) {
         sets.push('process_after = ?');
         params.push(update.processAfter);
       }
       if (setRecurrence) {
         sets.push('recurrence = ?');
         params.push(update.recurrence);
+        // A new schedule applies to the run already queued too: without this, an occurrence
+        // armed under the old schedule (say Saturday 2 PM) still fires after "not on weekends".
+        if (!setProcessAfter && update.recurrence && !finished) {
+          const next = nextCronRun(update.recurrence, new Date());
+          if (next) {
+            sets.push('process_after = ?');
+            params.push(next);
+          }
+        }
       }
       params.push(row.id);
 
@@ -143,7 +192,8 @@ export function updateTask(db: Database.Database, taskId: string, update: TaskUp
     }
   });
   tx();
-  return rows.length;
+  // Callers report "touched" as live occurrences changed; a finished run awaiting its clone counts once.
+  return Math.max(live, rows.length > 0 ? 1 : 0);
 }
 
 // Only tasks carry a recurrence (non-task writeSessionMessage never sets one),

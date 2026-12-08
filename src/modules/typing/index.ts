@@ -22,7 +22,8 @@ import fs from 'fs';
 import { getContainerConfig } from '../../db/container-configs.js';
 import { log } from '../../log.js';
 import { adapterPrefixesReplies, replyPrefixMode, withGroupPrefix } from '../../reply-prefix.js';
-import { heartbeatPath } from '../../session-manager.js';
+import { getDeliveredIds, getDueOutboundMessages } from '../../db/session-db.js';
+import { heartbeatPath, openInboundDb, openOutboundDb } from '../../session-manager.js';
 
 const TYPING_REFRESH_MS = 4000;
 /**
@@ -83,6 +84,26 @@ interface TypingTarget {
 
 let adapter: TypingAdapter | null = null;
 const typingRefreshers = new Map<string, TypingTarget>();
+
+/**
+ * True when the agent's reply is already written and only waiting for the next
+ * delivery poll: a "working on it" then would land a second before the answer.
+ */
+function replyWaiting(agentGroupId: string, sessionId: string): boolean {
+  let outDb: ReturnType<typeof openOutboundDb> | undefined;
+  let inDb: ReturnType<typeof openInboundDb> | undefined;
+  try {
+    outDb = openOutboundDb(agentGroupId, sessionId);
+    inDb = openInboundDb(agentGroupId, sessionId);
+    const delivered = getDeliveredIds(inDb);
+    return getDueOutboundMessages(outDb).some((m) => !delivered.has(m.id) && m.kind !== 'system');
+  } catch {
+    return false; // no DBs yet: nothing written
+  } finally {
+    outDb?.close();
+    inDb?.close();
+  }
+}
 /** Per session: the pending notice timer, or 'sent' once it went out for the current request. */
 const workingNotices = new Map<string, NodeJS.Timeout | 'sent'>();
 
@@ -101,6 +122,7 @@ function armWorkingNotice(sessionId: string, channelType: string): void {
     // Only while the agent is still actively working; a request it finished
     // without replying (nothing to say) gets no notice.
     if (!entry || !isHeartbeatFresh(entry.agentGroupId, sessionId) || !adapter?.deliver) return;
+    if (replyWaiting(entry.agentGroupId, sessionId)) return;
     let content = JSON.stringify({ text: WORKING_NOTICE_TEXT });
     // Shared number: like every reply, it carries this business's assistant name.
     if (replyPrefixMode() === 'group' && !adapterPrefixesReplies(entry.channelType))
