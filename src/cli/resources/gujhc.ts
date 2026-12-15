@@ -125,6 +125,13 @@ async function boardNow(courts: string[]): Promise<Record<string, unknown>> {
   }
 }
 
+/** The --matters value for a matter: 9/22, 9/14s1 (supplementary 1), 9/3p1 (separate 1); null if the board can't place it. */
+function watchAs(m: { room: string | null; court: string; sr: number; list: string }): string | null {
+  const [kind, n] = m.list.split('-');
+  const suffix = kind === 'DAILY' ? '' : kind === 'SUPPLEMENTARY' ? `s${n}` : kind === 'SEPARATE' ? `p${n}` : null;
+  return m.room && suffix !== null ? `${m.room}/${m.sr}${suffix}` : null;
+}
+
 const CONFIRM_NOTE =
   'Confirm to the person from this reading only: say what the board shows now (or that court has not started), when alerts will come, and that a summary comes at the end of the day. Never say a watch is "working" unless readable is true.';
 
@@ -175,8 +182,9 @@ registerResource({
           matters: hits.map((h) => ({
             court: h.matter.room ?? h.matter.court,
             court_code: h.matter.court,
+            judge: h.matter.judge,
             list: h.matter.list,
-            watch_as: `${h.matter.room ?? h.matter.court}/${h.matter.sr}${h.matter.list.startsWith('SUPPLEMENTARY-') ? `s${h.matter.list.slice(14)}` : ''}`,
+            watch_as: watchAs(h.matter),
             coram: h.matter.coram,
             board: h.matter.board,
             sr: h.matter.sr,
@@ -237,29 +245,36 @@ registerResource({
         const destination = chatOf(group, args, ctx);
         const before = numbers(args.before, '--before');
         const date = isoDateArg(args.date, istDate(new Date()));
-        // The board shows court ROOM numbers ("9"); the cause list prints court codes (5455). Accept either.
-        let rooms: Record<string, string> | null = null;
-        const roomFor = async (court: string): Promise<{ court: string; code?: string }> => {
-          if (court.length <= 3) return { court };
-          rooms ??= (await readCauselist(date))?.rooms ?? {};
-          const room = rooms[court];
-          if (!room)
+        // The board shows court ROOM numbers ("9"); the cause list prints court codes (5455). Accept either,
+        // and take the bench's full name from that day's cause list so every alert names the judge.
+        let day: Awaited<ReturnType<typeof readCauselist>> | undefined;
+        const roomFor = async (court: string): Promise<{ court: string; code?: string; judge?: string }> => {
+          if (day === undefined) day = await readCauselist(date).catch(() => null);
+          const rooms = day?.rooms ?? {};
+          const code = court.length <= 3 ? Object.keys(rooms).find((c) => rooms[c] === court) : court;
+          if (court.length > 3 && !rooms[court])
             throw new Error(
               `Court code ${court} is not in the cause list for ${date}. Use the court number shown on the board (e.g. 9).`,
             );
-          return { court: room, code: court };
+          const judge = code ? day?.judges[code] : undefined;
+          return {
+            court: court.length <= 3 ? court : rooms[court],
+            ...(code ? { code } : {}),
+            ...(judge ? { judge } : {}),
+          };
         };
-        const listOf = (s?: string) => (s ? `SUPPLEMENTARY-${s}` : 'DAILY');
+        const listOf = (kind?: string, n?: string) =>
+          !kind ? 'DAILY' : `${kind.toLowerCase() === 's' ? 'SUPPLEMENTARY' : 'SEPARATE'}-${n}`;
         const items: WatchItem[] = [];
         for (const pair of (str(args.matters) ?? '').split(/[,\s]+/).filter(Boolean)) {
-          const m = pair.match(/^(\d{1,6})[/:](\d{1,4})(?:s(\d))?$/i);
+          const m = pair.match(/^(\d{1,6})[/:](\d{1,4})(?:([sp])(\d))?$/i);
           if (!m)
             throw new Error(
-              `--matters: court/serial like 9/22 (court 9, Sr 22), or 9/14s1 for Sr 14 of supplementary list 1; got "${pair}"`,
+              `--matters: court/serial like 9/22 (court 9, Sr 22), 9/14s1 for Sr 14 of supplementary list 1, 9/3p1 for separate board 1; got "${pair}"`,
             );
           items.push({
             ...(await roomFor(m[1])),
-            list: listOf(m[3]),
+            list: listOf(m[3], m[4]),
             sr: Number(m[2]),
             before: before.length ? before : [10, 5],
             at: [],

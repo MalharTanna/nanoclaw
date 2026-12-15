@@ -43,6 +43,7 @@ import {
 export interface WatchItem {
   court: string; // the court ROOM number, as the display board shows it ("9")
   code?: string; // the cause list's court code (5455), for reference
+  judge?: string; // "Justice J. C. Doshi", named in every alert
   list?: string; // "DAILY" (default) or "SUPPLEMENTARY-1"...: the board list the serial is on
   sr: number;
   board?: number; // which of the court's lists in the cause list (1 = daily)
@@ -155,12 +156,16 @@ export function evaluate(watch: Watch, board: Board, now: Date): CheckResult {
   for (const item of watch.items) {
     // The court's row, on the same list (a court may be on its supplementary list, numbered from 1 again).
     const wanted = item.list ?? 'DAILY';
-    const row = board.rows.find((r) => r.court === item.court && (r.list === null || r.list === wanted));
+    // A row whose list can't be read ("3--") is only trusted for the daily list.
+    const row = board.rows.find(
+      (r) => r.court === item.court && (r.list === wanted || (r.list === null && wanted === 'DAILY')),
+    );
     if (!row || row.sr === null) continue;
     const cur = row.sr;
     item.lastSeen = { sr: cur, at };
     changed = true;
     const listName = wanted === 'DAILY' ? '' : ` of ${wanted.replace('-', ' ').toLowerCase()}`;
+    const courtName = `Court ${item.court} (${item.judge ?? row.coram})`;
     const what = `Sr ${item.sr}${listName}${item.caseNo ? ` (${item.caseNo}${item.label ? `, ${item.label}` : ''})` : ''}`;
     const key = (k: string) => `${item.court}/${item.sr}/${k}`;
     const fire = (k: string) => {
@@ -173,7 +178,7 @@ export function evaluate(watch: Watch, board: Board, now: Date): CheckResult {
       if (fire('reached')) {
         for (const n of item.before) fire(`before${n}`);
         lines.push(
-          `Court ${item.court} (${row.coram}) is at Sr ${cur}${listName}: your matter ${what} ${cur === item.sr ? 'is being called now' : 'has been reached'}.`,
+          `${courtName} is at Sr ${cur}${listName}: your matter ${what} ${cur === item.sr ? 'is being called now' : 'has been reached'}.`,
         );
       }
     } else {
@@ -183,15 +188,13 @@ export function evaluate(watch: Watch, board: Board, now: Date): CheckResult {
         .filter((n) => cur >= item.sr - n && !item.fired.includes(key(`before${n}`)));
       if (due.length > 0) {
         for (const n of due) fire(`before${n}`);
-        lines.push(
-          `Court ${item.court} (${row.coram}) is at Sr ${cur}${listName}: your matter ${what} is ${item.sr - cur} away.`,
-        );
+        lines.push(`${courtName} is at Sr ${cur}${listName}: your matter ${what} is ${item.sr - cur} away.`);
       }
     }
     const crossed = [...item.at].sort((a, b) => a - b).filter((t) => cur >= t && !item.fired.includes(key(`at${t}`)));
     if (crossed.length > 0) {
       for (const t of crossed) fire(`at${t}`);
-      lines.push(`Court ${item.court} (${row.coram}) has crossed Sr ${crossed.join(' and ')}: now at Sr ${cur}.`);
+      lines.push(`${courtName} has crossed Sr ${crossed.join(' and ')}: now at Sr ${cur}.`);
     }
   }
   return { lines, changed };
@@ -201,7 +204,7 @@ export function evaluate(watch: Watch, board: Board, now: Date): CheckResult {
 export function summary(watch: Watch): string {
   const out = [`Board watch for ${niceDate(watch.date)} has ended.`];
   for (const item of watch.items) {
-    const what = `Court ${item.court}, Sr ${item.sr}${item.caseNo ? ` (${item.caseNo})` : ''}`;
+    const what = `Court ${item.court}${item.judge ? ` (${item.judge})` : ''}, Sr ${item.sr}${item.caseNo ? ` (${item.caseNo})` : ''}`;
     const targets = [...item.before.map((n) => `before${n}`), 'reached', ...item.at.map((t) => `at${t}`)];
     const sent = targets.filter((t) => item.fired.includes(`${item.court}/${item.sr}/${t}`)).length;
     if (!item.lastSeen) out.push(`- ${what}: the court did not show a serial on the board today.`);
@@ -350,7 +353,7 @@ export function listMessage(
     const side = h.side === 'respondent' ? ' - for the respondent' : '';
     const purpose = cut(purposeOf(m), 90);
     const list = m.list === 'DAILY' ? '' : ` (${m.list.replace('-', ' ').toLowerCase()})`;
-    return `${i + 1}. Court ${m.room ?? m.court} (${m.coram}) - Sr ${m.sr}${list} - ${m.caseNo}${extra}${m.district ? ` (${m.district})` : ''}\n   ${cut(partiesOf(m), 120)}${side}${purpose ? `\n   ${purpose}` : ''}`;
+    return `${i + 1}. Court ${m.room ?? m.court} - ${m.judge ?? m.coram} - Sr ${m.sr}${list} - ${m.caseNo}${extra}${m.district ? ` (${m.district})` : ''}\n   ${cut(partiesOf(m), 120)}${side}${purpose ? `\n   ${purpose}` : ''}`;
   });
   return `${who}: ${hits.length} matter${hits.length === 1 ? '' : 's'} on ${niceDate(isoDate)}\n\n${lines.join('\n\n')}\n\nSource: Gujarat High Court complete cause list for ${list.listDate}${created}.`;
 }
@@ -368,6 +371,7 @@ export function watchFromHits(f: Follow, isoDate: string, hits: Hit[], now: Date
     items: hits.map((h) => ({
       court: h.matter.room ?? h.matter.court,
       code: h.matter.court,
+      judge: h.matter.judge ?? undefined,
       list: h.matter.list,
       sr: h.matter.sr,
       board: h.matter.board,

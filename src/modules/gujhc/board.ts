@@ -53,11 +53,16 @@ export function parseBoard(html: string): Board {
   return { date, rows };
 }
 
-/** "14-DAILY" -> "DAILY"; "1-SUPPLEMENTARY - 1" -> "SUPPLEMENTARY-1"; anything else -> null. */
+/**
+ * Which list a board serial is on: "14-DAILY" / "3-DAILY - I" -> "DAILY"; "1-SUPPLEMENTARY - 1" or
+ * "1-SUPPLEMENTARY" -> "SUPPLEMENTARY-1"; "2-SEPARATELY NOTIFIED" -> "SEPARATE-1"; anything else -> null.
+ */
 export function listOf(srText: string): string | null {
   const t = srText.toUpperCase();
-  const sup = t.match(/SUPPLEMENTARY\s*-?\s*(\d+)/);
-  if (sup) return `SUPPLEMENTARY-${sup[1]}`;
+  const sup = t.match(/SUPPLEMENTARY(?:\s*-\s*(\d+))?/);
+  if (sup) return `SUPPLEMENTARY-${sup[1] ?? 1}`;
+  const sep = t.match(/SEP[AE]RATE(?:LY)?(?:[A-Z\s]*-\s*(\d+))?/);
+  if (sep) return `SEPARATE-${sep[1] ?? 1}`;
   if (/DAILY/.test(t)) return 'DAILY';
   return null;
 }

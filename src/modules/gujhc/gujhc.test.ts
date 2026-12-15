@@ -4,8 +4,8 @@ import path from 'path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { parseBoard, type Board } from './board.js';
-import { findAdvocate, nameVariants, parseCauselist, partiesOf, purposeOf } from './causelist.js';
+import { listOf, parseBoard, type Board } from './board.js';
+import { benchFrom, findAdvocate, listKind, nameVariants, parseCauselist, partiesOf, purposeOf } from './causelist.js';
 import { evaluate, loadState, nextCourtDay, saveState, summary, tick, type Follow, type Watch } from './watch.js';
 
 // ─────────────────────────────── A cause list in the PDF's real layout ───────────────────────────────
@@ -195,6 +195,46 @@ const boardHtml = (date: string, rows: Array<[string, string, string, string]>) 
     .map(([c, j, s, d]) => `<tr class='disprow' ><td>${c}</td><td>${j}</td><td>${s}</td><td>${d}</td></tr>`)
     .join('') +
   '</table>';
+
+describe('bench names and list kinds', () => {
+  it("reads the bench in full from a board's first page, two judges or one, registrars too", () => {
+    expect(
+      benchFrom([
+        'FIRST PAGE',
+        'HIGH COURT OF GUJARAT',
+        'IN THE DIVISION COURT OF',
+        'HONOURABLE THE ACTING CHIEF JUSTICE MR. JUSTICE MANASH LIST DATE: 15/12/2026',
+        'RANJAN PATHAK 1st Sitting:11:00 AM - 01:45 PM',
+        'AND 2nd Sitting:02:30 PM - 05:00 PM',
+        'HONOURABLE MR. JUSTICE NIRZAR S. DESAI',
+      ]),
+    ).toBe('Justice Manash Ranjan Pathak and Justice Nirzar S. Desai');
+    expect(
+      benchFrom([
+        'HIGH COURT OF GUJARAT',
+        'LIST DATE: 15/12/2026',
+        'IN THE COURT OF 1st Sitting:11:00 AM',
+        'HONOURABLE MR.JUSTICE MAULIK J.SHELAT',
+      ]),
+    ).toBe('Justice Maulik J. Shelat');
+    expect(
+      benchFrom(['HIGH COURT OF GUJARAT', 'IN THE COURT OF 1st Sitting:11:00 AM', 'ADDITIONAL REGISTRAR (JUDICIAL)']),
+    ).toBe('Additional Registrar (Judicial)');
+  });
+
+  it('names each board the way the display board does', () => {
+    expect(listKind('DAILY BOARD COURT NO : 5447')).toBe('DAILY');
+    expect(listKind('DAILY BOARD NO. I COURT NO : 5447')).toBe('DAILY');
+    expect(listKind('SUPPLEMENTARY BOARD- II COURT NO : 5470')).toBe('SUPPLEMENTARY-2');
+    expect(listKind('SUPPLEMENTARY BOARD COURT NO : 5470')).toBe('SUPPLEMENTARY-1');
+    expect(listKind('SEPERATE BOARD - I COURT NO : 5460')).toBe('SEPARATE-1');
+    expect(listKind('SEPARATELY NOTIFIED BOARD COURT NO : 5460')).toBe('SEPARATE-1');
+    expect(listKind('OFFICE OBJECTIONS BOARD COURT NO :')).toBe('OFFICE-OBJECTIONS');
+    expect(
+      ['14-DAILY', '3-DAILY - I', '1-SUPPLEMENTARY - 1', '1-SUPPLEMENTARY', '2-SEPARATELY NOTIFIED', '4--'].map(listOf),
+    ).toEqual(['DAILY', 'DAILY', 'SUPPLEMENTARY-1', 'SUPPLEMENTARY-1', 'SEPARATE-1', null]);
+  });
+});
 
 describe('display board', () => {
   it('reads court, bench and serial per row', () => {
@@ -404,7 +444,7 @@ describe('daily routine', () => {
     await tick({ now: at('19:00', '2026-12-11'), readList, send }, dir);
     expect(asked).toEqual(['2026-12-14']);
     expect(sent[0]).toContain('Nishith P Acharya: 3 matters on Mon, 14 Dec');
-    expect(sent[0]).toContain('Court 5455 (NSK,J) - Sr 2 - R/CR.MA/2669/2020');
+    expect(sent[0]).toContain('Court 5455 - NSK,J - Sr 2 - R/CR.MA/2669/2020');
     expect(sent[0]).toContain('Sr 1 (supplementary 1)');
     expect(sent[1]).toContain('Board alerts are set for Mon, 14 Dec');
     const s = loadState(dir);

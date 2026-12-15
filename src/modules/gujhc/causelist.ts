@@ -35,6 +35,7 @@ export interface Matter {
   coram: string; // judges' short names as on the board, e.g. "NSK,J"
   board: number; // which of the court's boards this day (1 = first)
   list: string; // the board it is on, as the display board names it: "DAILY", "SUPPLEMENTARY-1", ...
+  judge: string | null; // the bench in full: "Justice J. C. Doshi", or two judges joined with " and "
   room: string | null; // the court room number the display board shows ("9"), from the portal's court list
   boardTitle: string; // first heading of that board, e.g. "URGENT MATTER - ON THE TOP OF THE BOARD"
   heading: string; // section heading the matter sits under, e.g. "FRESH MATTERS"
@@ -50,6 +51,7 @@ export interface Causelist {
   listDate: string; // DD/MM/YYYY
   createdAt: string | null; // "2026-12-14T21:11:37+05:30", from the PDF
   courts: Record<string, string>; // court code -> coram
+  judges: Record<string, string>; // court code -> the bench in full, from each board's first page
   rooms: Record<string, string>; // court code -> court room number, e.g. 5455 -> "9"
   matters: Matter[];
 }
@@ -138,6 +140,66 @@ function rowOf(line: Word[], col: Columns): Row {
 }
 
 /** Parse the complete cause list from `pdftotext -bbox` output. */
+const ROMAN: Record<string, number> = { I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6 };
+
+/** A board title -> its list, named as the display board names it ("SUPPLEMENTARY-2"). */
+export function listKind(title: string): string {
+  const t = title.toUpperCase();
+  const n = (m: RegExpMatchArray) => (m[1] ? (ROMAN[m[1]] ?? Number(m[1])) || 1 : 1);
+  const sup = t.match(/SUPPLEMENTARY\s*BOARD(?:\s*-\s*([IVX]+|\d+)\b)?/);
+  if (sup) return `SUPPLEMENTARY-${n(sup)}`;
+  const sep = t.match(/SEP[AE]RATE(?:LY)?[A-Z\s]*BOARD(?:\s*-\s*([IVX]+|\d+)\b)?/);
+  if (sep) return `SEPARATE-${n(sep)}`;
+  if (/OFFICE OBJECTIONS/.test(t)) return 'OFFICE-OBJECTIONS';
+  return 'DAILY';
+}
+
+/** "HONOURABLE MR. JUSTICE J. C. DOSHI" -> "J. C. Doshi" style title case. */
+function titleCase(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/(^|[\s.(])([a-z])/g, (_, a: string, b: string) => a + b.toUpperCase())
+    .replace(/\.(?=[A-Za-z]{2,})/g, '. ') // "J.Shelat" -> "J. Shelat"
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * The bench from the lines above a board's "COURT NO :" line:
+ *   HONOURABLE THE ACTING CHIEF JUSTICE MR. JUSTICE MANASH   LIST DATE: ..
+ *   RANJAN PATHAK                                            1st Sitting: ..
+ *   AND
+ *   HONOURABLE MR. JUSTICE NIRZAR S. DESAI
+ * -> "Justice Manash Ranjan Pathak and Justice Nirzar S. Desai". Registrars keep their title.
+ */
+export function benchFrom(lines: string[]): string | null {
+  const start = lines.findIndex((l) => /HIGH COURT OF GUJARAT/.test(l));
+  const text = lines
+    .slice(start + 1)
+    .map((l) =>
+      l
+        .replace(/LIST DATE:.*$/, '')
+        .replace(/\d(st|nd|rd|th) Sitting.*$/i, '')
+        .replace(/IN THE (DIVISION )?COURT OF/, '')
+        .replace(/^\s*AND\s*$/, ' | ')
+        .replace(/\b(DAILY|SUPPLEMENTARY|SEPERATE|SEPARATE|OFFICE OBJECTIONS)\b.*$/, '')
+        .trim(),
+    )
+    .filter(Boolean)
+    .join(' ');
+  const parts = text
+    .split(/\s*\|\s*|(?=HONOURABLE)/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => {
+      const j = p.match(/JUSTICE\s+(?!.*JUSTICE)(.+)$/);
+      if (j) return `Justice ${titleCase(j[1])}`;
+      return titleCase(p.replace(/^HONOURABLE\s*/, ''));
+    })
+    .filter((p) => p.length > 2);
+  return parts.length ? parts.join(' and ') : null;
+}
+
 /** Put the court room numbers (from the portal's court list) on a parsed list. */
 export function withRooms(list: Causelist, rooms: Record<string, string>): Causelist {
   list.rooms = rooms;
@@ -167,9 +229,18 @@ export function parseCauselist(html: string, createdAt: string | null = null): C
   let nextList: string | null = null; // a "SUPPLEMENTARY BOARD - II" title seen: the next board is that list
   let list = 'DAILY';
 
+  const judges: Record<string, string> = {};
   for (const words of bboxPages(html)) {
+    const pageLines: string[] = [];
     for (const line of lines(words)) {
       const text = line.map((w) => w.text).join(' ');
+      pageLines.push(text);
+      // A board's first page names its bench above "... COURT NO : 5460".
+      const bench = text.match(/COURT NO\s*:\s*(\d{4,6})\b/);
+      if (bench && !judges[bench[1]]) {
+        const who = benchFrom(pageLines.slice(0, -1));
+        if (who) judges[bench[1]] = who;
+      }
       const h = text.match(/LIST DATE:\s*(\d\d\/\d\d\/\d{4}).*?CORAM:\s*(.*?)\s*COURT:\s*(\d+)/);
       if (h) {
         listDate ||= h[1];
@@ -186,9 +257,9 @@ export function parseCauselist(html: string, createdAt: string | null = null): C
         courts[court] = coram;
         continue;
       }
-      const sup = text.match(/SUPPLEMENTARY\s+BOARD\s*-\s*([IVX]+)\b/);
-      if (sup)
-        nextList = `SUPPLEMENTARY-${({ I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6 } as Record<string, number>)[sup[1]] ?? sup[1]}`;
+      // The board's title sits on its "COURT NO :" line: DAILY BOARD, SUPPLEMENTARY BOARD - II,
+      // SEPERATE BOARD - I, SEPARATELY NOTIFIED BOARD, OFFICE OBJECTIONS BOARD. Its serials start from 1.
+      if (/COURT NO\s*:/.test(text)) nextList = listKind(text);
       const c = columnsOf(line);
       if (c) {
         col = c;
@@ -211,6 +282,7 @@ export function parseCauselist(html: string, createdAt: string | null = null): C
         current = {
           court,
           coram,
+          judge: null,
           board,
           list,
           room: null,
@@ -249,7 +321,8 @@ export function parseCauselist(html: string, createdAt: string | null = null): C
       'Could not read the cause list: its layout has changed. Tell the person the list could not be read, and do not guess.',
     );
   }
-  return { listDate, createdAt: createdAt ?? meta?.[1] ?? null, courts, rooms: {}, matters };
+  for (const m of matters) m.judge = judges[m.court] ?? null;
+  return { listDate, createdAt: createdAt ?? meta?.[1] ?? null, courts, judges, rooms: {}, matters };
 }
 
 // ─────────────────────────────── Finding an advocate ───────────────────────────────
