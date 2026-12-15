@@ -5,7 +5,7 @@
  * these.
  *
  *   ncl hc causelist --advocate "Nishith P Acharya" [--alias "Nishit Acharya"] [--date 2026-12-15]
- *   ncl hc board [--court 5455,5448]
+ *   ncl hc board [--court 9,2]
  *   ncl hc watch --matters 9/22,1/71,9/14s1 [--before 10,5] [--at 9:10,15] [--from 11:00 --to 17:00] [--date ..] [--mention @9198..]
  *   ncl hc watches | ncl hc unwatch --id <id>
  *   ncl hc follow --advocate "Nishith P Acharya" [--alias ..] [--before 10,5] [--from 11:00 --to 17:00] [--mention @9198..]
@@ -176,6 +176,7 @@ registerResource({
             court: h.matter.room ?? h.matter.court,
             court_code: h.matter.court,
             list: h.matter.list,
+            watch_as: `${h.matter.room ?? h.matter.court}/${h.matter.sr}${h.matter.list.startsWith('SUPPLEMENTARY-') ? `s${h.matter.list.slice(14)}` : ''}`,
             coram: h.matter.coram,
             board: h.matter.board,
             sr: h.matter.sr,
@@ -196,7 +197,9 @@ registerResource({
       access: 'open',
       description:
         'The live Gujarat High Court display board now: the serial each court is at. --court limits it to some courts.',
-      args: [{ name: 'court', type: 'string', description: 'Court numbers, comma-separated, e.g. 5455,5448.' }],
+      args: [
+        { name: 'court', type: 'string', description: 'Court numbers as on the board, comma-separated, e.g. 9,2.' },
+      ],
       handler: async (args) => {
         const board = await fetchBoard();
         const wanted = str(args.court)
