@@ -34,15 +34,18 @@ import {
   partiesOf,
   pdfWords,
   purposeOf,
+  withRooms,
   type Hit,
 } from './causelist.js';
 
 // ─────────────────────────────── Types and state ───────────────────────────────
 
 export interface WatchItem {
-  court: string;
+  court: string; // the court ROOM number, as the display board shows it ("9")
+  code?: string; // the cause list's court code (5455), for reference
+  list?: string; // "DAILY" (default) or "SUPPLEMENTARY-1"...: the board list the serial is on
   sr: number;
-  board?: number; // which of the court's boards (1 = main), from the cause list
+  board?: number; // which of the court's lists in the cause list (1 = daily)
   caseNo?: string;
   label?: string; // e.g. the petitioner's name, for the message
   before: number[]; // alert when the court is this many matters away, e.g. [10, 5]
@@ -150,33 +153,27 @@ export function evaluate(watch: Watch, board: Board, now: Date): CheckResult {
   let changed = false;
   const at = istTime(now);
   for (const item of watch.items) {
-    const row = board.rows.find((r) => r.court === item.court);
+    // The court's row, on the same list (a court may be on its supplementary list, numbered from 1 again).
+    const wanted = item.list ?? 'DAILY';
+    const row = board.rows.find((r) => r.court === item.court && (r.list === null || r.list === wanted));
     if (!row || row.sr === null) continue;
     const cur = row.sr;
     item.lastSeen = { sr: cur, at };
     changed = true;
-    const what = `Sr ${item.sr}${item.caseNo ? ` (${item.caseNo}${item.label ? `, ${item.label}` : ''})` : ''}`;
+    const listName = wanted === 'DAILY' ? '' : ` of ${wanted.replace('-', ' ').toLowerCase()}`;
+    const what = `Sr ${item.sr}${listName}${item.caseNo ? ` (${item.caseNo}${item.label ? `, ${item.label}` : ''})` : ''}`;
     const key = (k: string) => `${item.court}/${item.sr}/${k}`;
     const fire = (k: string) => {
       if (item.fired.includes(key(k))) return false;
       item.fired.push(key(k));
       return true;
     };
-    // A matter on a court's second (or later) board: its serials restart from 1, so the serial
-    // alone can't place it. Alert only when the board shows its own case number.
-    if ((item.board ?? 1) > 1) {
-      if (item.caseNo && row.details.toUpperCase().includes(item.caseNo.toUpperCase()) && fire('reached')) {
-        for (const n of item.before) fire(`before${n}`);
-        lines.push(`Court ${item.court} (${row.coram}) is now on your matter ${what} (Sr ${cur} of its later board).`);
-      }
-      continue;
-    }
     // The court has reached or passed the matter: say so once, and drop the earlier "N away" alerts.
     if (cur >= item.sr && item.before.length > 0) {
       if (fire('reached')) {
         for (const n of item.before) fire(`before${n}`);
         lines.push(
-          `Court ${item.court} (${row.coram}) is at Sr ${cur}: your matter ${what} ${cur === item.sr ? 'is being called now' : 'has been reached'}.`,
+          `Court ${item.court} (${row.coram}) is at Sr ${cur}${listName}: your matter ${what} ${cur === item.sr ? 'is being called now' : 'has been reached'}.`,
         );
       }
     } else {
@@ -186,7 +183,9 @@ export function evaluate(watch: Watch, board: Board, now: Date): CheckResult {
         .filter((n) => cur >= item.sr - n && !item.fired.includes(key(`before${n}`)));
       if (due.length > 0) {
         for (const n of due) fire(`before${n}`);
-        lines.push(`Court ${item.court} (${row.coram}) is at Sr ${cur}: your matter ${what} is ${item.sr - cur} away.`);
+        lines.push(
+          `Court ${item.court} (${row.coram}) is at Sr ${cur}${listName}: your matter ${what} is ${item.sr - cur} away.`,
+        );
       }
     }
     const crossed = [...item.at].sort((a, b) => a - b).filter((t) => cur >= t && !item.fired.includes(key(`at${t}`)));
@@ -350,7 +349,8 @@ export function listMessage(
     const extra = m.connected.length ? ` (with ${m.connected.join(', ')})` : '';
     const side = h.side === 'respondent' ? ' - for the respondent' : '';
     const purpose = cut(purposeOf(m), 90);
-    return `${i + 1}. Court ${m.court} (${m.coram}) - Sr ${m.sr}${m.board > 1 ? ` (board ${m.board})` : ''} - ${m.caseNo}${extra}${m.district ? ` (${m.district})` : ''}\n   ${cut(partiesOf(m), 120)}${side}${purpose ? `\n   ${purpose}` : ''}`;
+    const list = m.list === 'DAILY' ? '' : ` (${m.list.replace('-', ' ').toLowerCase()})`;
+    return `${i + 1}. Court ${m.room ?? m.court} (${m.coram}) - Sr ${m.sr}${list} - ${m.caseNo}${extra}${m.district ? ` (${m.district})` : ''}\n   ${cut(partiesOf(m), 120)}${side}${purpose ? `\n   ${purpose}` : ''}`;
   });
   return `${who}: ${hits.length} matter${hits.length === 1 ? '' : 's'} on ${niceDate(isoDate)}\n\n${lines.join('\n\n')}\n\nSource: Gujarat High Court complete cause list for ${list.listDate}${created}.`;
 }
@@ -366,7 +366,9 @@ export function watchFromHits(f: Follow, isoDate: string, hits: Hit[], now: Date
     to: f.to,
     mention: f.mention,
     items: hits.map((h) => ({
-      court: h.matter.court,
+      court: h.matter.room ?? h.matter.court,
+      code: h.matter.court,
+      list: h.matter.list,
       sr: h.matter.sr,
       board: h.matter.board,
       caseNo: h.matter.caseNo,
@@ -438,9 +440,7 @@ async function tickFollows(state: State, deps: Deps): Promise<boolean> {
     state.watches = state.watches.filter((w) => !(w.followId === f.id && w.date === target));
     if (hits.length > 0 && f.before.length > 0) {
       state.watches.push(watchFromHits(f, target, hits, now));
-      const later = hits.some((h) => h.matter.board > 1)
-        ? " For matters on a court's later board, I alert when the matter is called."
-        : '';
+      const later = '';
       await deps.send(
         f.agentGroupId,
         f.destination,
@@ -487,9 +487,9 @@ const cache = new Map<string, { at: number; list: ReturnType<typeof parseCauseli
 export async function readCauselist(isoDate: string): Promise<ReturnType<typeof parseCauselist> | null> {
   const hit = cache.get(isoDate);
   if (hit && Date.now() - hit.at < 30 * 60_000) return hit.list;
-  const pdf = await fetchCompleteCauselistPdf(isoDate);
-  if (!pdf) return null;
-  const list = parseCauselist(await pdfWords(pdf));
+  const got = await fetchCompleteCauselistPdf(isoDate);
+  if (!got) return null;
+  const list = withRooms(parseCauselist(await pdfWords(got.pdf)), got.rooms);
   cache.set(isoDate, { at: Date.now(), list });
   for (const k of [...cache.keys()]) if (k < addDays(isoDate, -3)) cache.delete(k);
   return list;

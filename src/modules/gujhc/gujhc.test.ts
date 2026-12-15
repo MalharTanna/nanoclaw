@@ -118,6 +118,7 @@ ${page(30, '5455', 'NSK,J', [
   [[PARTY, 'Court details COURT, AMRELI']],
 ])}
 ${page(0, '5455', 'NSK,J', [
+  [[60, 'SUPPLEMENTARY BOARD - I COURT NO : C WING - FIRST FLOOR COURT ROOM NO: 3']],
   [[200, 'FRESH MATTERS']],
   [
     [SNO, '1'],
@@ -156,7 +157,8 @@ describe('complete cause list', () => {
       ['5455', 2, 1, 'F/SCA/38177/2026'], // a second board of the same court, numbered from 1
       ['5468', 1, 108, 'R/SCA/15280/2025'],
     ]);
-    expect(list.matters[1]).toMatchObject({ district: 'KACHCHH', heading: 'FRESH MATTERS' });
+    expect(list.matters[1]).toMatchObject({ district: 'KACHCHH', heading: 'FRESH MATTERS', list: 'DAILY' });
+    expect(list.matters[3]).toMatchObject({ list: 'SUPPLEMENTARY-1', sr: 1 });
     expect(list.matters[2].connected).toEqual(['F/SA/21795/2025']);
   });
 
@@ -198,15 +200,25 @@ describe('display board', () => {
   it('reads court, bench and serial per row', () => {
     const b = parseBoard(
       boardHtml('15/12/2026', [
-        ['5455', 'NSK,J', '19', 'R/SCA/17115/2026'],
+        // As the live board shows it: COURT No is the court room, the serial carries its list.
+        ['9', 'NSK,J', '19-DAILY', 'R/SCA/17115/2026'],
+        ['8', 'VDN,J', '1-SUPPLEMENTARY - 1', 'R/SCA/18773/2026'],
         ['', 'DNR,J', '---', 'MENTIONING'],
       ]),
     );
     expect(b).toEqual({
       date: '15/12/2026',
       rows: [
-        { court: '5455', coram: 'NSK,J', sr: 19, srText: '19', details: 'R/SCA/17115/2026' },
-        { court: '', coram: 'DNR,J', sr: null, srText: '---', details: 'MENTIONING' },
+        { court: '9', coram: 'NSK,J', sr: 19, list: 'DAILY', srText: '19-DAILY', details: 'R/SCA/17115/2026' },
+        {
+          court: '8',
+          coram: 'VDN,J',
+          sr: 1,
+          list: 'SUPPLEMENTARY-1',
+          srText: '1-SUPPLEMENTARY - 1',
+          details: 'R/SCA/18773/2026',
+        },
+        { court: '', coram: 'DNR,J', sr: null, list: null, srText: '---', details: 'MENTIONING' },
       ],
     });
   });
@@ -218,9 +230,16 @@ describe('display board', () => {
 // ─────────────────────────────── Watches ───────────────────────────────
 
 const at = (hhmm: string, day = '2026-12-15') => new Date(`${day}T${hhmm}:00+05:30`);
-const board = (rows: Array<[string, number]>, date = '15/12/2026'): Board => ({
+const board = (rows: Array<[string, number] | [string, number, string]>, date = '15/12/2026'): Board => ({
   date,
-  rows: rows.map(([court, sr]) => ({ court, coram: 'NSK,J', sr, srText: String(sr), details: '' })),
+  rows: rows.map(([court, sr, list = 'DAILY']) => ({
+    court,
+    coram: 'NSK,J',
+    sr,
+    list,
+    srText: `${sr}-${list}`,
+    details: '',
+  })),
 });
 
 function watch(over: Partial<Watch> = {}): Watch {
@@ -272,15 +291,15 @@ describe('board watch alerts', () => {
     ]);
   });
 
-  it("a matter on a court's later board alerts only when the board shows its case number", () => {
+  it("the court's other list says nothing about a matter; the matching list does", () => {
     const w = watch({
-      items: [{ court: '5455', sr: 3, board: 2, caseNo: 'F/SCA/38177/2026', before: [10, 5], at: [], fired: [] }],
+      items: [
+        { court: '9', list: 'SUPPLEMENTARY-1', sr: 14, caseNo: 'F/SCA/38177/2026', before: [10, 5], at: [], fired: [] },
+      ],
     });
-    expect(evaluate(w, board([['5455', 40]]), at('12:00')).lines).toEqual([]); // board 1's Sr 40 says nothing about board 2
-    const b = board([['5455', 3]]);
-    b.rows[0].details = 'F/SCA/38177/2026';
-    expect(evaluate(w, b, at('15:00')).lines).toEqual([
-      'Court 5455 (NSK,J) is now on your matter Sr 3 (F/SCA/38177/2026) (Sr 3 of its later board).',
+    expect(evaluate(w, board([['9', 40, 'DAILY']]), at('12:00')).lines).toEqual([]); // the daily list's Sr 40
+    expect(evaluate(w, board([['9', 4, 'SUPPLEMENTARY-1']]), at('15:00')).lines).toEqual([
+      'Court 9 (NSK,J) is at Sr 4 of supplementary 1: your matter Sr 14 of supplementary 1 (F/SCA/38177/2026) is 10 away.',
     ]);
   });
 
@@ -386,7 +405,7 @@ describe('daily routine', () => {
     expect(asked).toEqual(['2026-12-14']);
     expect(sent[0]).toContain('Nishith P Acharya: 3 matters on Mon, 14 Dec');
     expect(sent[0]).toContain('Court 5455 (NSK,J) - Sr 2 - R/CR.MA/2669/2020');
-    expect(sent[0]).toContain('Sr 1 (board 2)');
+    expect(sent[0]).toContain('Sr 1 (supplementary 1)');
     expect(sent[1]).toContain('Board alerts are set for Mon, 14 Dec');
     const s = loadState(dir);
     expect(s.watches).toHaveLength(1);

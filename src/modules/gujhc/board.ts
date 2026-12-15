@@ -11,9 +11,10 @@
 export const BOARD_URL = 'https://gujarathighcourt.nic.in/boarddisplay';
 
 export interface BoardRow {
-  court: string;
+  court: string; // the court ROOM number ("9"), not the cause list's court code (5455)
   coram: string;
   sr: number | null; // null when the court shows no serial ("---", mentioning, rising)
+  list: string | null; // which list the serial is on: "DAILY", "SUPPLEMENTARY-1", ... (from "1-SUPPLEMENTARY - 1")
   srText: string;
   details: string;
 }
@@ -47,9 +48,18 @@ export function parseBoard(html: string): Board {
     if (cells.length < 3) continue;
     const [court, coram, srText, details = ''] = cells;
     const n = srText.match(/^\s*(\d{1,4})\b/);
-    rows.push({ court: court.trim(), coram, sr: n ? Number(n[1]) : null, srText, details });
+    rows.push({ court: court.trim(), coram, sr: n ? Number(n[1]) : null, list: listOf(srText), srText, details });
   }
   return { date, rows };
+}
+
+/** "14-DAILY" -> "DAILY"; "1-SUPPLEMENTARY - 1" -> "SUPPLEMENTARY-1"; anything else -> null. */
+export function listOf(srText: string): string | null {
+  const t = srText.toUpperCase();
+  const sup = t.match(/SUPPLEMENTARY\s*-?\s*(\d+)/);
+  if (sup) return `SUPPLEMENTARY-${sup[1]}`;
+  if (/DAILY/.test(t)) return 'DAILY';
+  return null;
 }
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;

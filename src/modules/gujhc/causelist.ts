@@ -34,6 +34,8 @@ export interface Matter {
   court: string; // court code, the board's "COURT No", e.g. 5455
   coram: string; // judges' short names as on the board, e.g. "NSK,J"
   board: number; // which of the court's boards this day (1 = first)
+  list: string; // the board it is on, as the display board names it: "DAILY", "SUPPLEMENTARY-1", ...
+  room: string | null; // the court room number the display board shows ("9"), from the portal's court list
   boardTitle: string; // first heading of that board, e.g. "URGENT MATTER - ON THE TOP OF THE BOARD"
   heading: string; // section heading the matter sits under, e.g. "FRESH MATTERS"
   sr: number;
@@ -47,7 +49,8 @@ export interface Matter {
 export interface Causelist {
   listDate: string; // DD/MM/YYYY
   createdAt: string | null; // "2026-12-14T21:11:37+05:30", from the PDF
-  courts: Record<string, string>; // court -> coram
+  courts: Record<string, string>; // court code -> coram
+  rooms: Record<string, string>; // court code -> court room number, e.g. 5455 -> "9"
   matters: Matter[];
 }
 
@@ -135,6 +138,18 @@ function rowOf(line: Word[], col: Columns): Row {
 }
 
 /** Parse the complete cause list from `pdftotext -bbox` output. */
+/** Put the court room numbers (from the portal's court list) on a parsed list. */
+export function withRooms(list: Causelist, rooms: Record<string, string>): Causelist {
+  list.rooms = rooms;
+  for (const m of list.matters) m.room = rooms[m.court] ?? null;
+  return list;
+}
+
+/** "Court - 9" -> "9"; special courts ("Special Court - 51") keep their number too. */
+export function roomOf(courtname: string): string | null {
+  return courtname.match(/(\d+)\s*$/)?.[1] ?? null;
+}
+
 export function parseCauselist(html: string, createdAt: string | null = null): Causelist {
   const meta = html.match(/<meta name="CreationDate" content="([^"]+)"/);
   let listDate = '';
@@ -149,6 +164,8 @@ export function parseCauselist(html: string, createdAt: string | null = null): C
   let current: Matter | null = null;
   let newBoard = false;
   let lastSr = 0;
+  let nextList: string | null = null; // a "SUPPLEMENTARY BOARD - II" title seen: the next board is that list
+  let list = 'DAILY';
 
   for (const words of bboxPages(html)) {
     for (const line of lines(words)) {
@@ -162,11 +179,16 @@ export function parseCauselist(html: string, createdAt: string | null = null): C
           lastSr = 0;
           current = null;
           heading = '';
+          nextList = null;
+          list = 'DAILY';
         }
         coram = h[2].trim();
         courts[court] = coram;
         continue;
       }
+      const sup = text.match(/SUPPLEMENTARY\s+BOARD\s*-\s*([IVX]+)\b/);
+      if (sup)
+        nextList = `SUPPLEMENTARY-${({ I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6 } as Record<string, number>)[sup[1]] ?? sup[1]}`;
       const c = columnsOf(line);
       if (c) {
         col = c;
@@ -181,6 +203,8 @@ export function parseCauselist(html: string, createdAt: string | null = null): C
         if (board === 0 || sr < lastSr || (newBoard && sr <= lastSr)) {
           board += 1;
           boardTitle = heading;
+          list = board === 1 && !nextList ? 'DAILY' : (nextList ?? `BOARD-${board}`);
+          nextList = null;
         }
         newBoard = false;
         lastSr = sr;
@@ -188,6 +212,8 @@ export function parseCauselist(html: string, createdAt: string | null = null): C
           court,
           coram,
           board,
+          list,
+          room: null,
           boardTitle,
           heading,
           sr,
@@ -223,7 +249,7 @@ export function parseCauselist(html: string, createdAt: string | null = null): C
       'Could not read the cause list: its layout has changed. Tell the person the list could not be read, and do not guess.',
     );
   }
-  return { listDate, createdAt: createdAt ?? meta?.[1] ?? null, courts, matters };
+  return { listDate, createdAt: createdAt ?? meta?.[1] ?? null, courts, rooms: {}, matters };
 }
 
 // ─────────────────────────────── Finding an advocate ───────────────────────────────
@@ -324,7 +350,10 @@ export const portalDate = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7
  * Download the complete cause list PDF for a date. Null when the court has not
  * published it (yet): the portal then answers with no PDF.
  */
-export async function fetchCompleteCauselistPdf(isoDate: string, fetchImpl: FetchLike = fetch): Promise<Buffer | null> {
+export async function fetchCompleteCauselistPdf(
+  isoDate: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<{ pdf: Buffer; rooms: Record<string, string> } | null> {
   const ua = { 'User-Agent': 'Mozilla/5.0 (Miroflow cause-list reader)' };
   // The portal keeps a session: open it, then load the date's court list, then ask for the PDF.
   const jar = new Map<string, string>();
@@ -349,11 +378,16 @@ export async function fetchCompleteCauselistPdf(isoDate: string, fetchImpl: Fetc
   });
   keep(day);
   const dayJson = (await day.json().catch(() => null)) as {
-    finaldata?: Array<{ ERRORS?: unknown; courtdata?: unknown[] }>;
+    finaldata?: Array<{ ERRORS?: unknown; courtdata?: Array<{ courtcode?: string; courtname?: string }> }>;
   } | null;
   // No courts for the date: the list isn't published (or the court isn't sitting).
   if (!dayJson?.finaldata?.[0] || dayJson.finaldata[0].ERRORS !== undefined || !dayJson.finaldata[0].courtdata?.length)
     return null;
+  const rooms: Record<string, string> = {};
+  for (const c of dayJson.finaldata[0].courtdata) {
+    const room = c.courtname ? roomOf(c.courtname) : null;
+    if (c.courtcode && room) rooms[c.courtcode.trim()] = room;
+  }
   const body = new URLSearchParams({
     coram: '',
     coramOrder: '',
@@ -376,7 +410,7 @@ export async function fetchCompleteCauselistPdf(isoDate: string, fetchImpl: Fetc
   if (!res.ok) throw new Error(`The High Court portal answered ${res.status}.`);
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.length < 1000 || buf.subarray(0, 4).toString() !== '%PDF') return null;
-  return buf;
+  return { pdf: buf, rooms };
 }
 
 /** `pdftotext -bbox` (every word with its position), from a buffer. */

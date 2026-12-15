@@ -6,7 +6,7 @@
  *
  *   ncl hc causelist --advocate "Nishith P Acharya" [--alias "Nishit Acharya"] [--date 2026-12-15]
  *   ncl hc board [--court 5455,5448]
- *   ncl hc watch --matters 5455/22,5447/71 [--before 10,5] [--at 5455:10,15] [--from 11:00 --to 17:00] [--date ..] [--mention @9198..]
+ *   ncl hc watch --matters 9/22,1/71,9/14s1 [--before 10,5] [--at 9:10,15] [--from 11:00 --to 17:00] [--date ..] [--mention @9198..]
  *   ncl hc watches | ncl hc unwatch --id <id>
  *   ncl hc follow --advocate "Nishith P Acharya" [--alias ..] [--before 10,5] [--from 11:00 --to 17:00] [--mention @9198..]
  *   ncl hc follows | ncl hc unfollow --id <id>
@@ -173,7 +173,9 @@ registerResource({
           searched_for: nameVariants(n),
           count: hits.length,
           matters: hits.map((h) => ({
-            court: h.matter.court,
+            court: h.matter.room ?? h.matter.court,
+            court_code: h.matter.court,
+            list: h.matter.list,
             coram: h.matter.coram,
             board: h.matter.board,
             sr: h.matter.sr,
@@ -212,11 +214,16 @@ registerResource({
     watch: {
       access: 'open',
       description:
-        "Watch matters on a day's board (default today): alerts when a court is N matters away (--before 10,5) and when it reaches the matter; or when a court crosses serials (--at 5455:10,15;5448:20). Runs from --from to --to (default 10:30 to 17:30), checks every 2 minutes, one message per check, says so if the board cannot be read, and sends a summary at the end. Get courts and serials from `ncl hc causelist`, never from memory.",
+        "Watch matters on a day's board (default today): alerts when a court is N matters away (--before 10,5) and when it reaches the matter; or when a court crosses serials (--at 9:10,15;2:20). Runs from --from to --to (default 10:30 to 17:30), checks every 2 minutes, one message per check, says so if the board cannot be read, and sends a summary at the end. Get courts and serials from `ncl hc causelist`, never from memory.",
       args: [
-        { name: 'matters', type: 'string', description: 'court/serial pairs, e.g. 5455/22,5447/71.' },
+        {
+          name: 'matters',
+          type: 'string',
+          description:
+            'court/serial pairs as on the board, e.g. 9/22,1/71; add s1 for supplementary list 1 (9/14s1). Court codes like 5455 also work.',
+        },
         { name: 'before', type: 'string', description: 'Alert this many matters before, e.g. 10,5.' },
-        { name: 'at', type: 'string', description: 'Serial thresholds per court, e.g. 5455:10,15;5448:10,20.' },
+        { name: 'at', type: 'string', description: 'Serial thresholds per court, e.g. 9:10,15;2:10,20.' },
         { name: 'date', type: 'string', description: 'YYYY-MM-DD (default today).' },
         { name: 'from', type: 'string', description: 'Start, e.g. 11:00.' },
         { name: 'to', type: 'string', description: 'End, e.g. 17:00.' },
@@ -226,19 +233,50 @@ registerResource({
         const group = groupOf(args, ctx);
         const destination = chatOf(group, args, ctx);
         const before = numbers(args.before, '--before');
+        const date = isoDateArg(args.date, istDate(new Date()));
+        // The board shows court ROOM numbers ("9"); the cause list prints court codes (5455). Accept either.
+        let rooms: Record<string, string> | null = null;
+        const roomFor = async (court: string): Promise<{ court: string; code?: string }> => {
+          if (court.length <= 3) return { court };
+          rooms ??= (await readCauselist(date))?.rooms ?? {};
+          const room = rooms[court];
+          if (!room)
+            throw new Error(
+              `Court code ${court} is not in the cause list for ${date}. Use the court number shown on the board (e.g. 9).`,
+            );
+          return { court: room, code: court };
+        };
+        const listOf = (s?: string) => (s ? `SUPPLEMENTARY-${s}` : 'DAILY');
         const items: WatchItem[] = [];
         for (const pair of (str(args.matters) ?? '').split(/[,\s]+/).filter(Boolean)) {
-          const m = pair.match(/^(\d{3,6})[/:](\d{1,4})$/);
-          if (!m) throw new Error(`--matters: court/serial like 5455/22, got "${pair}"`);
-          items.push({ court: m[1], sr: Number(m[2]), before: before.length ? before : [10, 5], at: [], fired: [] });
+          const m = pair.match(/^(\d{1,6})[/:](\d{1,4})(?:s(\d))?$/i);
+          if (!m)
+            throw new Error(
+              `--matters: court/serial like 9/22 (court 9, Sr 22), or 9/14s1 for Sr 14 of supplementary list 1; got "${pair}"`,
+            );
+          items.push({
+            ...(await roomFor(m[1])),
+            list: listOf(m[3]),
+            sr: Number(m[2]),
+            before: before.length ? before : [10, 5],
+            at: [],
+            fired: [],
+          });
         }
         for (const part of (str(args.at) ?? '')
           .split(';')
           .map((x) => x.trim())
           .filter(Boolean)) {
-          const m = part.match(/^(\d{3,6}):([\d,\s]+)$/);
-          if (!m) throw new Error(`--at: court:serials like 5455:10,15, got "${part}"`);
-          items.push({ court: m[1], sr: 0, before: [], at: numbers(m[2], '--at'), fired: [] });
+          const m = part.match(/^(\d{1,6}):([\d,\s]+)$/);
+          if (!m) throw new Error(`--at: court:serials like 9:10,15, got "${part}"`);
+          items.push({
+            ...(await roomFor(m[1])),
+            list: 'DAILY',
+            sr: 0,
+            before: [],
+            at: numbers(m[2], '--at'),
+            fired: [],
+          });
         }
         if (items.length === 0) throw new Error('Give --matters (court/serial) and/or --at (court:serials).');
         const now = new Date();
@@ -246,7 +284,7 @@ registerResource({
           id: newId('w'),
           agentGroupId: group,
           destination,
-          date: isoDateArg(args.date, istDate(now)),
+          date,
           from: time(args.from, '10:30'),
           to: time(args.to, '17:30'),
           mention: mentionOf(args.mention),
