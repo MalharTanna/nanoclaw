@@ -1,4 +1,5 @@
 import { findByName, getAllDestinations, type DestinationEntry } from './destinations.js';
+import { chatErrorText } from './error-text.js';
 import {
   getPendingMessages,
   markProcessing,
@@ -284,7 +285,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         platform_id: routing.platformId,
         channel_type: routing.channelType,
         thread_id: routing.threadId,
-        content: JSON.stringify({ text: `Error: ${errMsg}` }),
+        content: JSON.stringify({ text: chatErrorText(errMsg) }),
       });
 
       // The batch is still acked completed below (no redelivery). Without
@@ -622,7 +623,7 @@ function handleEvent(event: ProviderEvent, _routing: RoutingContext): void {
  * `Error:` prefix — the provider's text is already a user-facing message.
  */
 function deliverErrorResult(text: string, routing: RoutingContext): void {
-  log('Error result with no <message> envelope — delivering to channel');
+  log(`Error result with no <message> envelope — delivering a plain notice to channel (raw: ${text.slice(0, 300)})`);
   writeMessageOut({
     id: generateId(),
     in_reply_to: routing.inReplyTo,
@@ -630,7 +631,7 @@ function deliverErrorResult(text: string, routing: RoutingContext): void {
     platform_id: routing.platformId,
     channel_type: routing.channelType,
     thread_id: routing.threadId,
-    content: JSON.stringify({ text }),
+    content: JSON.stringify({ text: chatErrorText(text) }),
   });
 }
 
@@ -685,6 +686,11 @@ export function dispatchResultText(
     if (!dest) {
       log(`Unknown destination in <message to="${toName}">, dropping block`);
       scratchpadParts.push(`[dropped: unknown destination "${toName}"] ${body}`);
+      continue;
+    }
+    // An empty block (or one holding only an <internal> note) would reach the chat as a blank message.
+    if (!body.replace(/<internal>[\s\S]*?<\/internal>/g, '').trim()) {
+      log(`Empty <message to="${toName}"> block, not sent`);
       continue;
     }
     sendToDestination(dest, body, routing);

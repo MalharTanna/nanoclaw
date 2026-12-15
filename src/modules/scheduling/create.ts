@@ -32,6 +32,10 @@ export interface PreparedScheduledTask {
   processAfter: string;
   /** Plain reminder: this exact text is posted to the origin chat by the host, without waking the agent. */
   message?: string | null;
+  /** A recurring task stops after this time (ISO): "today only" requests end today instead of running for weeks. */
+  until?: string | null;
+  /** Repeating plain reminder that stops for the day once someone in the chat replies "taken" / "done". */
+  untilReply?: boolean;
 }
 
 export interface ScheduledTaskRow {
@@ -70,6 +74,38 @@ export function parseProcessAfter(value: unknown): string {
   const date = parseZonedToUtc(value, TIMEZONE);
   if (Number.isNaN(date.getTime())) throw new Error(`invalid --process-after: ${value}`);
   return date.toISOString();
+}
+
+/** Longest a recurring check may run before it needs a new end date. */
+export const MAX_UNTIL_DAYS = 92;
+
+/**
+ * `--until`: "today", a date (YYYY-MM-DD, meaning the end of that day), or a
+ * date and time, all in the install time zone. Returns ISO, or null for
+ * "none"/empty (no end).
+ */
+export function parseUntil(value: unknown, now: Date = new Date()): string | null {
+  if (value === undefined || value === null) return null;
+  const v = String(value).trim();
+  if (!v || /^(none|null|never)$/i.test(v)) return null;
+  let local = v;
+  if (/^today$/i.test(v)) local = `${localDate(now)} 23:59:59`;
+  else if (/^tomorrow$/i.test(v)) local = `${localDate(new Date(now.getTime() + 86_400_000))} 23:59:59`;
+  else if (/^\d{4}-\d{2}-\d{2}$/.test(v)) local = `${v} 23:59:59`;
+  const date = parseZonedToUtc(local, TIMEZONE);
+  if (Number.isNaN(date.getTime()))
+    throw new Error(`invalid --until: ${v} (use today, tomorrow, YYYY-MM-DD or "YYYY-MM-DD HH:MM")`);
+  return date.toISOString();
+}
+
+/** YYYY-MM-DD of `d` in the install time zone. */
+function localDate(d: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
 }
 
 export function validateRecurrence(value: string | null | undefined): void {
@@ -130,6 +166,10 @@ export function prepareScheduledTask(input: {
   script?: string | null;
   message?: string | null;
   dangerouslyOverrideRecurrenceLimit?: boolean;
+  until?: unknown;
+  /** Customers' recurring checks (a script) must say when they end: open-ended ones ran for weeks on stale targets. */
+  requireUntilForChecks?: boolean;
+  untilReply?: boolean;
 }): PreparedScheduledTask {
   const message = input.message?.trim() || plainReminderText(input.prompt ?? '', input.script) || null;
   if (message && input.script)
@@ -151,7 +191,30 @@ export function prepareScheduledTask(input: {
     processAfter = parseProcessAfter(input.processAfter);
   }
 
-  return { name: input.name, prompt, recurrence, script, processAfter, message };
+  const until = parseUntil(input.until);
+  if (until && !recurrence) throw new Error('--until only applies to a repeating task (with --recurrence)');
+  if (recurrence && script && !until && input.requireUntilForChecks)
+    throw new Error(
+      'A repeating check needs an end: add --until today (a one-day watch), --until YYYY-MM-DD, or a date and time. ' +
+        `At most ${MAX_UNTIL_DAYS} days ahead; extend it later with ncl tasks update --until.`,
+    );
+  if (until) {
+    if (until <= processAfter) throw new Error('--until is before the first run: nothing would ever run');
+    if (Date.parse(until) - Math.max(Date.now(), Date.parse(processAfter)) > MAX_UNTIL_DAYS * 86_400_000)
+      throw new Error(`--until is too far ahead (at most ${MAX_UNTIL_DAYS} days after the first run)`);
+  }
+  if (input.untilReply && !(recurrence && message))
+    throw new Error('--until-reply needs a repeating reminder with fixed text (--message and --recurrence)');
+  return {
+    name: input.name,
+    prompt,
+    recurrence,
+    script,
+    processAfter,
+    message,
+    until,
+    ...(input.untilReply ? { untilReply: true } : {}),
+  };
 }
 
 /** Persist a prepared task through NanoClaw's single task/session representation. */
@@ -176,6 +239,8 @@ export function createScheduledTask(
         prompt: task.prompt,
         script: task.script,
         ...(task.message ? { message: task.message } : {}),
+        ...(task.until ? { until: task.until } : {}),
+        ...(task.untilReply ? { untilReply: true } : {}),
         originSessionId: options?.originSessionId ?? null,
         // The chat the task was created in (its destination name): the default
         // place to deliver when the task fires.

@@ -181,7 +181,7 @@ function formatChatMessages(messages: MessageInRow[]): string {
 
 function formatSingleChat(msg: MessageInRow): string {
   const content = parseContent(msg.content);
-  const sender = content.sender || content.author?.fullName || content.author?.userName || 'Unknown';
+  const { sender, numberAttr } = senderOf(content);
   const time = formatLocalTime(msg.timestamp, TIMEZONE);
   const text = content.text || '';
   const idAttr = msg.seq != null ? ` id="${msg.seq}"` : '';
@@ -191,7 +191,30 @@ function formatSingleChat(msg: MessageInRow): string {
 
   const fromAttr = originAttr(msg);
 
-  return `<message${idAttr}${fromAttr} sender="${escapeXml(sender)}" time="${escapeXml(time)}"${replyAttr}>${replyPrefix}${escapeXml(text)}${attachmentsSuffix}</message>`;
+  return `<message${idAttr}${fromAttr} sender="${escapeXml(sender)}"${numberAttr} time="${escapeXml(time)}"${replyAttr}>${replyPrefix}${escapeXml(text)}${attachmentsSuffix}</message>`;
+}
+
+/**
+ * Who sent it, as people know them: WhatsApp gives a JID ("919876543210@s.whatsapp.net",
+ * or a hidden "1234…@lid" number) plus the name they set. Show the name, and the phone
+ * number when there is one, so the agent can tag people (@919876543210) and find
+ * members by name; never a hidden LID, which renders as a meaningless number.
+ */
+export function senderOf(content: {
+  sender?: string;
+  senderName?: string;
+  author?: { fullName?: string; userName?: string };
+}): { sender: string; numberAttr: string } {
+  const jid = typeof content.sender === 'string' ? content.sender : '';
+  const phone = /^(\d{7,15})(?::\d+)?@s\.whatsapp\.net$/.exec(jid)?.[1];
+  const isJid = /@(s\.whatsapp\.net|lid|g\.us)$/.test(jid);
+  const name =
+    (typeof content.senderName === 'string' && content.senderName.trim()) ||
+    (!isJid && jid) ||
+    content.author?.fullName ||
+    content.author?.userName ||
+    (phone ? `+${phone}` : 'Unknown');
+  return { sender: name, numberAttr: phone ? ` number="+${phone}"` : '' };
 }
 
 /**

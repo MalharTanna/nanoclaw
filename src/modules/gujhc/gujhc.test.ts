@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { listOf, parseBoard, type Board } from './board.js';
 import { benchFrom, findAdvocate, listKind, nameVariants, parseCauselist, partiesOf, purposeOf } from './causelist.js';
+import { noticesMessage, parseNotices } from './notices.js';
 import { evaluate, loadState, nextCourtDay, saveState, summary, tick, type Follow, type Watch } from './watch.js';
 
 // ─────────────────────────────── A cause list in the PDF's real layout ───────────────────────────────
@@ -366,7 +367,7 @@ describe('the host tick', () => {
   };
 
   it('checks every 2 minutes in the window, tags the advocate, and reports at the end', async () => {
-    saveState({ watches: [watch()], follows: [] }, dir);
+    saveState({ watches: [watch()], follows: [], notices: [] }, dir);
     await tick({ now: at('10:58'), readBoard: async () => board([['5455', 12]]), send }, dir);
     expect(sent).toEqual([]); // before the window
     await tick({ now: at('12:00'), readBoard: async () => board([['5455', 12]]), send }, dir);
@@ -380,8 +381,55 @@ describe('the host tick', () => {
     expect(sent.at(-1)).toContain('last seen at Sr 12 at 12:00 PM');
   });
 
+  it('--every sends where the court is at that interval, with the alerts', async () => {
+    saveState({ watches: [{ ...watch(), every: 10 }], follows: [], notices: [] }, dir);
+    await tick({ now: at('11:00'), readBoard: async () => board([['5455', 2]]), send }, dir);
+    expect(sent).toEqual(['@919999900000 Board update, 11:00 AM:\n- Court 5455 (NSK,J): at Sr 2, your matter Sr 22']);
+    await tick({ now: at('11:02'), readBoard: async () => board([['5455', 3]]), send }, dir);
+    expect(sent).toHaveLength(1); // checked, nothing to alert, status not due
+    await tick({ now: at('11:10'), readBoard: async () => board([['5455', 4]]), send }, dir);
+    expect(sent.at(-1)).toContain('Court 5455 (NSK,J): at Sr 4, your matter Sr 22');
+  });
+
+  it('a notice watch sends each new notice once, never the ones already there', async () => {
+    const n = (t: string) => ({ title: t, url: `https://x/${t}.pdf` });
+    saveState(
+      {
+        watches: [],
+        follows: [],
+        notices: [
+          {
+            id: 'n1',
+            agentGroupId: 'g',
+            destination: 'd',
+            from: '07:00',
+            to: '22:00',
+            days: [0, 1, 2, 3, 4, 5, 6],
+            seen: ['https://x/old.pdf'],
+            createdAt: '',
+            failures: 0,
+          },
+        ],
+      },
+      dir,
+    );
+    let page = [n('old')];
+    const readNotices = async () => page;
+    await tick({ now: at('11:00'), readNotices, send }, dir);
+    expect(sent).toEqual([]);
+    page = [n('Special Court on 16.12.2026'), n('old')];
+    await tick({ now: at('11:15'), readNotices, send }, dir);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain('*Special Court on 16.12.2026*');
+    await tick({ now: at('11:30'), readNotices, send }, dir);
+    await tick({ now: at('11:45'), readNotices, send }, dir);
+    expect(sent).toHaveLength(1); // never twice
+    await tick({ now: at('23:00'), readNotices: async () => [n('late'), ...page], send }, dir);
+    expect(sent).toHaveLength(1); // outside its hours
+  });
+
   it('says once when the board cannot be read, and again when it is back', async () => {
-    saveState({ watches: [watch()], follows: [] }, dir);
+    saveState({ watches: [watch()], follows: [], notices: [] }, dir);
     const fail = async () => {
       throw new Error('The High Court display board answered 503.');
     };
@@ -395,7 +443,7 @@ describe('the host tick', () => {
   });
 
   it("an old day's board triggers no alerts, and says so once an hour in", async () => {
-    saveState({ watches: [watch()], follows: [] }, dir);
+    saveState({ watches: [watch()], follows: [], notices: [] }, dir);
     const stale = async () => board([['5455', 20]], '12/12/2026');
     await tick({ now: at('11:00'), readBoard: stale, send }, dir);
     expect(sent).toEqual([]);
@@ -433,7 +481,7 @@ describe('daily routine', () => {
 
   it('Friday evening reads Monday, posts the matters and sets the alerts', async () => {
     expect(nextCourtDay('2026-12-11')).toBe('2026-12-14'); // Friday -> Monday
-    saveState({ watches: [], follows: [follow()] }, dir);
+    saveState({ watches: [], follows: [follow()], notices: [] }, dir);
     const asked: string[] = [];
     const readList = async (d: string) => {
       asked.push(d);
@@ -461,7 +509,7 @@ describe('daily routine', () => {
   });
 
   it('a list not out yet: retries quietly, says so once at 10 PM, gives up at 9:30 AM on the day', async () => {
-    saveState({ watches: [], follows: [follow()] }, dir);
+    saveState({ watches: [], follows: [follow()], notices: [] }, dir);
     const none = async () => null;
     await tick({ now: at('19:00', '2026-12-15'), readList: none, send }, dir);
     await tick({ now: at('19:31', '2026-12-15'), readList: none, send }, dir);
@@ -476,5 +524,23 @@ describe('daily routine', () => {
     expect(sent.at(-1)).toBe(
       'The High Court has not published a cause list for Wed, 16 Dec (a holiday, or not sitting). No board alerts for that day.',
     );
+  });
+});
+
+describe('High Court notices page', () => {
+  it('reads titles and links in page order, once each', () => {
+    const html = `<div id="block-miscnotification-miscnotification"><div class="sep"><span><a href="https://gujarathighcourt.nic.in/hccms/sites/default/files/miscnotifications/Notice regarding Special Court on 16.12.2026.pdf" target="_blank">Notice regarding Special Court on 16.12.2026.</a></span></div>
+      <div class="sep"><span><a href="/hccms/sites/default/files/miscnotifications/Notice regarding non availability of Hon'ble Mr. Justice X on 15.12.2026.pdf">Notice regarding non availability of Hon&#039;ble Mr. Justice X on 15.12.2026.</a></span></div>
+      <div class="sep"><span><a href="https://gujarathighcourt.nic.in/hccms/sites/default/files/miscnotifications/Notice regarding Special Court on 16.12.2026.pdf">dup</a></span></div></div>`;
+    const list = parseNotices(html);
+    expect(list).toHaveLength(2);
+    expect(list[0].title).toBe('Notice regarding Special Court on 16.12.2026');
+    expect(list[0].url).toBe(
+      'https://gujarathighcourt.nic.in/hccms/sites/default/files/miscnotifications/Notice%20regarding%20Special%20Court%20on%2016.12.2026.pdf',
+    );
+    expect(list[1].url).toContain("Hon'ble%20Mr.%20Justice%20X%20on%2015.12.2026.pdf");
+    expect(list[1].title).toBe("Notice regarding non availability of Hon'ble Mr. Justice X on 15.12.2026");
+    expect(() => parseNotices('<html>nothing</html>')).toThrow(/layout/);
+    expect(noticesMessage(list.slice(0, 1), '@91999')).toContain('@91999 A new notice has been uploaded');
   });
 });

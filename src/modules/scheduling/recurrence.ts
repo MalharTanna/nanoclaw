@@ -47,6 +47,15 @@ function appendHostTaskNote(agentGroupId: string, seriesId: string, note: string
   }
 }
 
+function untilOf(content: string | null | undefined): string | null {
+  try {
+    const u = (JSON.parse(content ?? '{}') as { until?: unknown }).until;
+    return typeof u === 'string' && u ? u : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function handleRecurrence(inDb: Database.Database, session: Session): Promise<void> {
   const recurring = getCompletedRecurring(inDb);
 
@@ -77,6 +86,15 @@ export async function handleRecurrence(inDb: Database.Database, session: Session
           scriptFails,
           sessionId: session.id,
         });
+        continue;
+      }
+
+      // Past its end (--until): the series is finished, not re-armed.
+      const until = untilOf(msg.content);
+      if (until && cronNext.toISOString() > until) {
+        clearRecurrence(inDb, msg.id);
+        appendHostTaskNote(session.agent_group_id, msg.series_id, `ended: its end time (${until}) was reached (host)`);
+        log.info('Task series ended at its end time', { seriesId: msg.series_id, until, sessionId: session.id });
         continue;
       }
 

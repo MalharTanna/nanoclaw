@@ -27,6 +27,7 @@ import { log } from '../../log.js';
 import { adapterPrefixesReplies, replyPrefixMode, withGroupPrefix } from '../../reply-prefix.js';
 import { getDestinationByName } from '../agent-to-agent/db/agent-destinations.js';
 import { fetchBoard, istBoardDate, type Board } from './board.js';
+import { fetchNotices, noticesMessage, type Notice } from './notices.js';
 import {
   fetchCompleteCauselistPdf,
   findAdvocate,
@@ -69,6 +70,24 @@ export interface Watch {
   failures: number;
   noticed: string[]; // one-off notices already sent ("unreadable", "stale", "summary")
   lastCheckAt?: string;
+  every?: number; // also send where each court is, every this many minutes ("update me every 10 minutes")
+  lastStatusAt?: string;
+}
+
+/** Watching the High Court notices page for one chat: each new notice is sent once. */
+export interface NoticeWatch {
+  id: string;
+  agentGroupId: string;
+  destination: string;
+  mention?: string;
+  from: string; // HH:MM IST
+  to: string;
+  days: number[]; // 0 Sunday .. 6 Saturday
+  seen: string[]; // notice links already known (sent, or there when the watch began)
+  createdAt: string;
+  lastCheckAt?: string;
+  failures: number;
+  told?: 'unreadable';
 }
 
 export interface Follow {
@@ -89,6 +108,7 @@ export interface Follow {
 interface State {
   watches: Watch[];
   follows: Follow[];
+  notices: NoticeWatch[];
 }
 
 const stateFile = (dataDir = DATA_DIR) => path.join(dataDir, 'gujhc.json');
@@ -96,9 +116,9 @@ const stateFile = (dataDir = DATA_DIR) => path.join(dataDir, 'gujhc.json');
 export function loadState(dataDir = DATA_DIR): State {
   try {
     const s = JSON.parse(fs.readFileSync(stateFile(dataDir), 'utf8')) as Partial<State>;
-    return { watches: s.watches ?? [], follows: s.follows ?? [] };
+    return { watches: s.watches ?? [], follows: s.follows ?? [], notices: s.notices ?? [] };
   } catch {
-    return { watches: [], follows: [] };
+    return { watches: [], follows: [], notices: [] };
   }
 }
 
@@ -243,7 +263,13 @@ export interface Deps {
   readBoard: () => Promise<Board>;
   readList: (isoDate: string) => Promise<ReturnType<typeof parseCauselist> | null>;
   send: (agentGroupId: string, destination: string, text: string) => Promise<boolean>;
+  readNotices: () => Promise<Notice[]>;
 }
+
+/** Check the notices page every this many minutes inside a notice watch's hours. */
+export const NOTICE_EVERY_MIN = 15;
+/** More new notices than this at once means the page changed (links renamed), not a flood of notices. */
+const NOTICE_FLOOD = 12;
 
 /** Check the board every this many minutes while a watch is open. */
 export const CHECK_EVERY_MIN = 2;
@@ -306,6 +332,13 @@ async function tickWatches(state: State, deps: Deps): Promise<boolean> {
         continue;
       }
       const r = evaluate(w, board, now);
+      // "Update me every 10 minutes": where each watched court is, alongside the alerts.
+      if (w.every && (!w.lastStatusAt || now.getTime() - Date.parse(w.lastStatusAt) >= w.every * 60_000 - 5_000)) {
+        w.lastStatusAt = now.toISOString();
+        const status = statusLines(w, board);
+        if (status.length > 0)
+          r.lines.push(...status.filter((l) => !r.lines.some((x) => x.startsWith(l.split(':')[0]))));
+      }
       if (r.lines.length > 0) {
         const head = `Board update, ${clock(istTime(now))}:`;
         await deps.send(
@@ -328,6 +361,83 @@ async function tickWatches(state: State, deps: Deps): Promise<boolean> {
   const before = state.watches.length;
   state.watches = state.watches.filter((w) => w.date >= addDays(today, -7));
   return dirty || state.watches.length !== before;
+}
+
+/** Where each watched court is now, one line per court (for periodic updates). */
+export function statusLines(w: Watch, board: Board): string[] {
+  const lines: string[] = [];
+  const done = new Set<string>();
+  for (const item of w.items) {
+    const key = `${item.court}/${item.list ?? 'DAILY'}`;
+    if (done.has(key)) continue;
+    done.add(key);
+    const wanted = item.list ?? 'DAILY';
+    const row = board.rows.find(
+      (r) => r.court === item.court && (r.list === wanted || (r.list === null && wanted === 'DAILY')),
+    );
+    const name = `Court ${item.court} (${item.judge ?? row?.coram ?? 'bench not shown'})`;
+    const mine = w.items
+      .filter((i) => i.court === item.court && (i.list ?? 'DAILY') === wanted && i.sr > 0)
+      .map((i) => i.sr)
+      .sort((a, b) => a - b);
+    const yours = mine.length ? `, your matter${mine.length > 1 ? 's' : ''} Sr ${mine.join(', ')}` : '';
+    lines.push(row?.sr != null ? `${name}: at Sr ${row.sr}${yours}` : `${name}: not on the board now${yours}`);
+  }
+  return lines;
+}
+
+async function tickNotices(state: State, deps: Deps): Promise<boolean> {
+  const { now } = deps;
+  const t = hhmm(istTime(now));
+  const day = istWeekday(istDate(now));
+  const due = state.notices.filter(
+    (n) =>
+      n.days.includes(day) &&
+      t >= hhmm(n.from) &&
+      t <= hhmm(n.to) &&
+      (!n.lastCheckAt || now.getTime() - Date.parse(n.lastCheckAt) >= NOTICE_EVERY_MIN * 60_000 - 5_000),
+  );
+  if (due.length === 0) return false;
+  let list: Notice[] | null = null;
+  let error = '';
+  try {
+    list = await deps.readNotices();
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+  }
+  for (const n of due) {
+    n.lastCheckAt = now.toISOString();
+    if (!list) {
+      n.failures += 1;
+      if (n.failures >= FAILURES_BEFORE_NOTICE && n.told !== 'unreadable') {
+        n.told = 'unreadable';
+        await deps.send(
+          n.agentGroupId,
+          n.destination,
+          `I can't read the High Court notices page right now (${error}). I'll keep checking and send anything new once it's back.`,
+        );
+      }
+      continue;
+    }
+    if (n.told === 'unreadable') {
+      n.told = undefined;
+      await deps.send(
+        n.agentGroupId,
+        n.destination,
+        'The High Court notices page is readable again; I am watching it.',
+      );
+    }
+    n.failures = 0;
+    const known = new Set(n.seen);
+    const fresh = list.filter((x) => !known.has(x.url));
+    if (fresh.length > 0 && fresh.length <= NOTICE_FLOOD)
+      await deps.send(n.agentGroupId, n.destination, noticesMessage(fresh, n.mention));
+    else if (fresh.length > NOTICE_FLOOD)
+      log.warn('High Court notices: too many new links at once, not sent', { count: fresh.length, watch: n.id });
+    // Remember everything on the page now, so nothing is ever sent twice.
+    n.seen = [...new Set([...list.map((x) => x.url), ...n.seen])].slice(0, 3000);
+  }
+  return true;
 }
 
 /** Shorten long text at a word boundary. */
@@ -466,16 +576,18 @@ export async function tick(deps: Partial<Deps> = {}, dataDir = DATA_DIR): Promis
   ticking = true;
   try {
     const state = loadState(dataDir);
-    if (state.watches.length === 0 && state.follows.length === 0) return;
+    if (state.watches.length === 0 && state.follows.length === 0 && state.notices.length === 0) return;
     const full: Deps = {
       now: deps.now ?? new Date(),
       readBoard: deps.readBoard ?? (() => fetchBoard()),
       readList: deps.readList ?? readCauselist,
       send: deps.send ?? sendToChat,
+      readNotices: deps.readNotices ?? (() => fetchNotices()),
     };
     const a = await tickFollows(state, full);
     const b = await tickWatches(state, full);
-    if (a || b) saveState(state, dataDir);
+    const c = await tickNotices(state, full);
+    if (a || b || c) saveState(state, dataDir);
   } catch (err) {
     log.error('High Court watch tick failed', { err });
   } finally {

@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { onTestFinished } from 'vitest';
 
 vi.mock('../../config.js', async () => {
   const actual = await vi.importActual('../../config.js');
@@ -439,6 +440,63 @@ describe('tasks CLI resource', () => {
       delete process.env.NANOCLAW_SHARED_NUMBER;
     });
 
+    it('a repeating check must say when it ends; a one-day watch ends today', async () => {
+      process.env.NANOCLAW_SHARED_NUMBER = 'true';
+      onTestFinished(() => {
+        delete process.env.NANOCLAW_SHARED_NUMBER;
+      });
+      const a = chat('mg-until', 'chat-until');
+      const noEnd = await dispatch(
+        {
+          id: 'c-u1',
+          command: 'tasks-create',
+          args: {
+            name: 'w',
+            prompt: 'Tell them',
+            script: 'echo x',
+            recurrence: '*/5 10-16 * * *',
+            process_after: '2999-03-01 10:00',
+          },
+        },
+        a,
+      );
+      expect(noEnd.ok).toBe(false);
+      expect(JSON.stringify(noEnd)).toContain('--until');
+      const tooFar = await dispatch(
+        {
+          id: 'c-u2',
+          command: 'tasks-create',
+          args: {
+            name: 'w',
+            prompt: 'Tell them',
+            script: 'echo x',
+            recurrence: '*/5 10-16 * * *',
+            process_after: '2999-03-01 10:00',
+            until: '2999-12-31',
+          },
+        },
+        a,
+      );
+      expect(tooFar.ok).toBe(false);
+      const ok = await dispatch(
+        {
+          id: 'c-u3',
+          command: 'tasks-create',
+          args: {
+            name: 'w',
+            prompt: 'Tell them',
+            script: 'echo x',
+            recurrence: '*/5 10-16 * * *',
+            process_after: '2999-03-01 10:00',
+            until: '2999-03-01',
+          },
+        },
+        a,
+      );
+      expect(ok.ok).toBe(true);
+      expect(JSON.stringify(ok)).toContain('"until":"2999-03-01T');
+    });
+
     it("no per-chat cap on a business's own number (its daily send limit protects it)", async () => {
       process.env.NANOCLAW_OWN_NUMBER = 'true';
       try {
@@ -494,6 +552,7 @@ describe('tasks CLI resource', () => {
             script: 'echo \'{"wakeAgent": false}\'',
             recurrence: '*/5 10-16 * * *',
             process_after: '2999-03-01 10:00',
+            until: '2999-03-01',
           },
         },
         a,

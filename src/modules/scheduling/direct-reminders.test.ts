@@ -236,3 +236,57 @@ describe('plain reminders (--message)', () => {
     db.close();
   });
 });
+
+describe('reminders that stop once someone replies (--until_reply)', () => {
+  it('skips the rest of the day after "taken", but not after unrelated chat', async () => {
+    const t = await create({
+      name: 'med',
+      message: 'Reminder: medicine',
+      recurrence: '*/10 * * * *',
+      until_reply: true,
+      dangerously_override_recurrence_limit: true,
+    });
+    const db = new Database(inboundDbPath('ag-1', t.session_id));
+    const series = t.series_id;
+    // Today's first reminder went out 20 minutes ago.
+    const firstAt = new Date(Date.now() - 20 * 60_000).toISOString();
+    insertTaskRow(db, {
+      id: `${series}-r1`,
+      seriesId: series,
+      processAfter: firstAt,
+      recurrence: null,
+      content: JSON.stringify({ prompt: 'x', message: 'Reminder: medicine' }),
+    });
+    db.prepare(`UPDATE messages_in SET status='completed' WHERE id=?`).run(`${series}-r1`);
+    db.prepare(`UPDATE messages_in SET process_after=? WHERE id=?`).run(
+      new Date(Date.now() - 1000).toISOString(),
+      series,
+    );
+
+    const chatDb = new Database(inboundDbPath('ag-1', 'chat-1'));
+    const say = (id: string, text: string, minsAgo: number) =>
+      chatDb
+        .prepare(
+          `INSERT INTO messages_in (id, seq, kind, timestamp, status, platform_id, channel_type, content) VALUES (?, ?, 'chat', ?, 'completed', '120363000000000001@g.us', 'whatsapp', ?)`,
+        )
+        .run(
+          id,
+          1000 + Math.round(minsAgo * 2) * 2,
+          new Date(Date.now() - minsAgo * 60_000).toISOString(),
+          JSON.stringify({ text, senderName: 'Hetal' }),
+        );
+    say('m0', 'taken', 30); // yesterday's-style reply before today's first reminder: does not count
+    say('m1', 'Please send the invoice for March and the GST working sheet too', 5);
+    expect(await deliverDuePlainReminders(db, 'ag-1')).toBe(1); // still nags
+
+    db.prepare(`UPDATE messages_in SET status='pending', process_after=? WHERE id=?`).run(
+      new Date(Date.now() - 500).toISOString(),
+      series,
+    );
+    say('m2', 'લીધી', 2);
+    expect(await deliverDuePlainReminders(db, 'ag-1')).toBe(0); // replied: no more today
+    expect(h.adapter.deliver).toHaveBeenCalledTimes(1);
+    chatDb.close();
+    db.close();
+  });
+});

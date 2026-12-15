@@ -17,6 +17,7 @@ import { log } from '../../log.js';
 import { getDestinationByName } from '../agent-to-agent/db/agent-destinations.js';
 import { plainReminderText } from './create.js';
 import { appendRunLog } from './run-log.js';
+import { doneReplySince, firstFireToday } from './until-reply.js';
 
 interface DueRow {
   id: string;
@@ -68,7 +69,14 @@ export async function deliverDuePlainReminders(inDb: Database.Database, agentGro
     .all() as DueRow[];
   let sent = 0;
   for (const row of rows) {
-    let content: { message?: unknown; prompt?: unknown; originDestination?: unknown; script?: unknown };
+    let content: {
+      message?: unknown;
+      prompt?: unknown;
+      originDestination?: unknown;
+      script?: unknown;
+      untilReply?: unknown;
+      originSessionId?: unknown;
+    };
     try {
       content = JSON.parse(row.content);
     } catch {
@@ -95,6 +103,26 @@ export async function deliverDuePlainReminders(inDb: Database.Database, agentGro
       inDb.prepare("UPDATE messages_in SET status = 'completed' WHERE id = ? AND status = 'pending'").run(row.id);
       log.info('Duplicate plain reminder skipped', { taskId: row.id });
       continue;
+    }
+
+    // "Until they reply": once someone answers "taken" / "done" after today's first reminder, the rest of today's are skipped.
+    if (content.untilReply === true) {
+      const series = row.series_id ?? row.id;
+      const first = firstFireToday(inDb, series, new Date());
+      const reply = first ? doneReplySince(agentGroupId, mg.platform_id, first) : null;
+      if (reply) {
+        inDb.prepare("UPDATE messages_in SET status = 'completed' WHERE id = ? AND status = 'pending'").run(row.id);
+        try {
+          appendRunLog(
+            agentGroupId,
+            series,
+            `Skipped: ${reply.who} replied "${reply.text.slice(0, 40)}" today, so no more reminders until tomorrow.`,
+          );
+        } catch {
+          /* the log is best effort */
+        }
+        continue;
+      }
     }
 
     // Claim first, so a slow send can never be fired twice by the next tick.

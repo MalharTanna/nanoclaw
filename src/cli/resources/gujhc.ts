@@ -13,6 +13,7 @@
  *
  * Watches and follows belong to the chat they were set in.
  */
+import { fetchNotices } from '../../modules/gujhc/notices.js';
 import { getDestinationByTarget } from '../../modules/agent-to-agent/db/agent-destinations.js';
 import { fetchBoard, istBoardDate } from '../../modules/gujhc/board.js';
 import { findAdvocate, nameVariants, partiesOf, purposeOf } from '../../modules/gujhc/causelist.js';
@@ -22,6 +23,7 @@ import {
   listMessage,
   loadState,
   newId,
+  type NoticeWatch,
   nextCourtDay,
   niceDate,
   readCauselist,
@@ -239,11 +241,20 @@ registerResource({
         { name: 'from', type: 'string', description: 'Start, e.g. 11:00.' },
         { name: 'to', type: 'string', description: 'End, e.g. 17:00.' },
         { name: 'mention', type: 'string', description: 'Number to tag in alerts, e.g. @919876543210.' },
+        {
+          name: 'every',
+          type: 'string',
+          description:
+            'Also send where each watched court is every N minutes (5 to 120), e.g. 10, when they ask for regular updates ("update me every 10 minutes").',
+        },
       ],
       handler: async (args, ctx) => {
         const group = groupOf(args, ctx);
         const destination = chatOf(group, args, ctx);
         const before = numbers(args.before, '--before');
+        const every = args.every === undefined ? undefined : Number(args.every);
+        if (every !== undefined && (!Number.isInteger(every) || every < 5 || every > 120))
+          throw new Error('--every: minutes between 5 and 120, e.g. 10');
         const date = isoDateArg(args.date, istDate(new Date()));
         // The board shows court ROOM numbers ("9"); the cause list prints court codes (5455). Accept either,
         // and take the bench's full name from that day's cause list so every alert names the judge.
@@ -310,6 +321,7 @@ registerResource({
           createdAt: now.toISOString(),
           failures: 0,
           noticed: [],
+          ...(every ? { every } : {}),
         };
         if (w.from >= w.to) throw new Error('--from must be before --to');
         const state = loadState();
@@ -321,6 +333,7 @@ registerResource({
           from: w.from,
           to: w.to,
           items: w.items.map(({ court, sr, before: b, at }) => ({ court, sr, before: b, at })),
+          ...(every ? { status_every_min: every } : {}),
           board_now: await boardNow([...new Set(items.map((i) => i.court))]),
           note: CONFIRM_NOTE,
         };
@@ -351,6 +364,97 @@ registerResource({
         if (state.watches.length === before) throw new Error('No such watch in this chat.');
         saveState(state);
         return { stopped: str(args.id) };
+      },
+    },
+    notices: {
+      access: 'open',
+      description:
+        'The latest Gujarat High Court notices (Misc. Notifications: judge not available, special court, late sitting...), newest first, with PDF links.',
+      args: [{ name: 'limit', type: 'string', description: 'How many (default 10).' }],
+      handler: async (args) => {
+        const n = Math.min(Math.max(Number(args.limit ?? 10) || 10, 1), 50);
+        return (await fetchNotices()).slice(0, n);
+      },
+    },
+    'watch-notices': {
+      access: 'open',
+      description:
+        'Send every NEW Gujarat High Court notice to this chat, once each (checked every 15 minutes in the hours given; notices already on the page now are not sent). One per chat: running it again changes the hours. Use this, never a self-made task, for "tell me when a new notice comes".',
+      args: [
+        { name: 'from', type: 'string', description: 'Start, e.g. 07:00 (default 07:00).' },
+        { name: 'to', type: 'string', description: 'End, e.g. 22:00 (default 22:00).' },
+        { name: 'days', type: 'string', description: 'Days, e.g. mon-sat (default) or mon-fri or all.' },
+        { name: 'mention', type: 'string', description: 'Number to tag, e.g. @919876543210.' },
+      ],
+      handler: async (args, ctx) => {
+        const group = groupOf(args, ctx);
+        const destination = chatOf(group, args, ctx);
+        const daysArg = (str(args.days) ?? 'mon-sat').toLowerCase();
+        const days =
+          daysArg === 'all'
+            ? [0, 1, 2, 3, 4, 5, 6]
+            : daysArg === 'mon-fri'
+              ? [1, 2, 3, 4, 5]
+              : daysArg === 'mon-sat'
+                ? [1, 2, 3, 4, 5, 6]
+                : null;
+        if (!days) throw new Error('--days: mon-sat, mon-fri or all');
+        const from = time(args.from, '07:00');
+        const to = time(args.to, '22:00');
+        if (from >= to) throw new Error('--from must be before --to');
+        const current = await fetchNotices(); // also proves the page can be read
+        const state = loadState();
+        const existing = state.notices.find((n) => n.agentGroupId === group && n.destination === destination);
+        const watch: NoticeWatch = existing ?? {
+          id: newId('n'),
+          agentGroupId: group,
+          destination,
+          from,
+          to,
+          days,
+          seen: current.map((x) => x.url),
+          createdAt: new Date().toISOString(),
+          failures: 0,
+        };
+        Object.assign(watch, { from, to, days, mention: mentionOf(args.mention) ?? watch.mention });
+        if (!existing) state.notices.push(watch);
+        saveState(state);
+        return {
+          id: watch.id,
+          from,
+          to,
+          days: daysArg,
+          updated_existing: Boolean(existing),
+          latest_on_page: current.slice(0, 3),
+          note: 'New notices only; the ones on the page now are not re-sent. Confirm the hours and days to the user from this result.',
+        };
+      },
+    },
+    'notice-watches': {
+      access: 'open',
+      description: "This chat's High Court notice watch, if any.",
+      args: [],
+      handler: async (args, ctx) => {
+        const group = groupOf(args, ctx);
+        const destination = chatOf(group, args, ctx);
+        return loadState()
+          .notices.filter((n) => n.agentGroupId === group && n.destination === destination)
+          .map(({ seen, ...n }) => ({ ...n, notices_known: seen.length }));
+      },
+    },
+    'unwatch-notices': {
+      access: 'open',
+      description: 'Stop sending new High Court notices to this chat.',
+      args: [],
+      handler: async (args, ctx) => {
+        const group = groupOf(args, ctx);
+        const destination = chatOf(group, args, ctx);
+        const state = loadState();
+        const before = state.notices.length;
+        state.notices = state.notices.filter((n) => !(n.agentGroupId === group && n.destination === destination));
+        if (state.notices.length === before) throw new Error('This chat has no notice watch.');
+        saveState(state);
+        return { stopped: true };
       },
     },
     follow: {

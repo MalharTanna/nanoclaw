@@ -29,6 +29,7 @@ import {
   makeTaskId,
   MAX_DAILY_FIRES,
   parseProcessAfter,
+  parseUntil,
   plainReminderText,
   prepareScheduledTask,
   reminderKey,
@@ -174,6 +175,8 @@ function parseContent(raw: string): {
   script: string | null;
   originSessionId: string | null;
   originDestination: string | null;
+  until?: string;
+  until_reply?: true;
 } {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -182,6 +185,8 @@ function parseContent(raw: string): {
       script: typeof parsed.script === 'string' ? parsed.script : null,
       originSessionId: typeof parsed.originSessionId === 'string' ? parsed.originSessionId : null,
       originDestination: typeof parsed.originDestination === 'string' ? parsed.originDestination : null,
+      ...(typeof parsed.until === 'string' ? { until: parsed.until } : {}),
+      ...(parsed.untilReply === true ? { until_reply: true } : {}),
     };
   } catch {
     // LEGACY-COMPAT(v1-tasks): plain-string content from rows that predate the
@@ -202,6 +207,8 @@ function toOutput(session: ScopedSession, row: TaskRow) {
     recurrence: row.recurrence,
     prompt: content.prompt.length > 120 ? content.prompt.slice(0, 117) + '...' : content.prompt,
     has_script: content.script ? 1 : 0,
+    ...(content.until ? { until: content.until } : {}),
+    ...(content.until_reply ? { until_reply: true } : {}),
     origin_session_id: content.originSessionId, // which session created the task (null for CLI-created)
     origin_destination: content.originDestination, // chat the task delivers to by default
     created_at: row.timestamp,
@@ -263,6 +270,9 @@ function createTask(args: Record<string, unknown>, ctx: CallerContext) {
     dangerouslyOverrideRecurrenceLimit: tenantLocked()
       ? Boolean(message) || plainReminderText(prompt, script) !== null
       : bool(args.dangerously_override_recurrence_limit),
+    until: args.until,
+    requireUntilForChecks: tenantLocked(),
+    untilReply: bool(args.until_reply),
   });
   const originSessionId = ctx.caller === 'agent' ? ctx.sessionId : null;
   const originDestination = originDestinationOf(group, originSessionId);
@@ -569,6 +579,7 @@ function updateTaskCommand(args: Record<string, unknown>, ctx: CallerContext) {
     update.recurrence = recurrence;
   }
   if (script !== undefined) update.script = script;
+  if (args.until !== undefined) update.until = parseUntil(args.until);
   const fields = Object.keys(update);
   if (fields.length === 0) throw new Error('nothing to update');
 
@@ -775,6 +786,18 @@ registerResource({
           description: 'First/next run time (ISO 8601 or naive local). Required for one-shots.',
         },
         {
+          name: 'until_reply',
+          type: 'boolean',
+          description:
+            'Repeating reminder that stops for the rest of the day once someone in the chat replies "taken", "done", "ok", "હા"... after that day\'s first reminder; it starts again the next day. Use for "keep reminding until she says taken".',
+        },
+        {
+          name: 'until',
+          type: 'string',
+          description:
+            'When a repeating task ends: today, tomorrow, YYYY-MM-DD (end of that day) or "YYYY-MM-DD HH:MM". A one-day request ("today till 9 PM", "for today\'s board") must end today. Required for repeating checks (--script).',
+        },
+        {
           name: 'script',
           type: 'string',
           description: 'Pre-task gate script (bash) — see the --script contract above.',
@@ -839,6 +862,11 @@ registerResource({
           description: `Schedule more than ${MAX_DAILY_FIRES} fires/day anyway. Only after the user explicitly confirmed they understand the quota/token cost and you agree it is right.`,
         },
         { name: 'script', type: 'string', description: 'New pre-task script; "null"/"none" removes it.' },
+        {
+          name: 'until',
+          type: 'string',
+          description: 'New end for a repeating task (today, YYYY-MM-DD, ...); "none" removes it.',
+        },
         {
           name: 'group',
           type: 'string',

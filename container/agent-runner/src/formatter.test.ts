@@ -243,3 +243,16 @@ describe('task origin chat', () => {
     expect(formatMessages(getPendingMessages())).not.toContain('whatsapp-removed');
   });
 });
+
+describe('WhatsApp senders', () => {
+  it('shows the name people know and the phone number, never a hidden LID', () => {
+    insertMessage('w1', 'chat', { sender: '919876543210@s.whatsapp.net', senderName: 'Hetal', text: 'hi' });
+    insertMessage('w2', 'chat', { sender: '44281234567890@lid', senderName: 'Sagar', text: 'ok' });
+    insertMessage('w3', 'chat', { sender: '919812345678@s.whatsapp.net', text: 'no name set' });
+    const result = formatMessages(getPendingMessages());
+    expect(result).toContain('sender="Hetal" number="+919876543210"');
+    expect(result).toContain('sender="Sagar" time=');
+    expect(result).not.toContain('44281234567890');
+    expect(result).toContain('sender="+919812345678" number="+919812345678"');
+  });
+});

@@ -56,6 +56,39 @@ afterEach(() => {
 });
 
 describe('handleRecurrence', () => {
+  it('ends a series at its --until instead of re-arming it (a "today only" watch stops today)', async () => {
+    const db = freshDb();
+    const until = new Date(Date.now() + 60_000).toISOString(); // ends before the next 09:00
+    insertTaskRow(db, {
+      id: 'task-u',
+      seriesId: 'task-u',
+      processAfter: '2020-01-01T00:00:00.000Z',
+      recurrence: '0 9 * * *',
+      content: JSON.stringify({ prompt: 'board watch', until }),
+    });
+    db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-u'`).run();
+    await handleRecurrence(db, fakeSession());
+    const rows = db.prepare(`SELECT id, recurrence FROM messages_in`).all() as Array<{
+      id: string;
+      recurrence: string | null;
+    }>;
+    expect(rows).toEqual([{ id: 'task-u', recurrence: null }]);
+  });
+
+  it('keeps re-arming while the end is still ahead', async () => {
+    const db = freshDb();
+    insertTaskRow(db, {
+      id: 'task-v',
+      seriesId: 'task-v',
+      processAfter: '2020-01-01T00:00:00.000Z',
+      recurrence: '0 9 * * *',
+      content: JSON.stringify({ prompt: 'board watch', until: new Date(Date.now() + 5 * 86_400_000).toISOString() }),
+    });
+    db.prepare(`UPDATE messages_in SET status='completed' WHERE id='task-v'`).run();
+    await handleRecurrence(db, fakeSession());
+    expect((db.prepare(`SELECT COUNT(*) n FROM messages_in`).get() as { n: number }).n).toBe(2);
+  });
+
   it('clones a completed recurring task with a next-run in the future', async () => {
     const db = freshDb();
     insertTaskRow(db, {

@@ -426,7 +426,7 @@ describe('error result with no <message> envelope', () => {
 
     const out = getUndeliveredMessages();
     expect(out).toHaveLength(1);
-    expect(JSON.parse(out[0].content).text).toBe(budgetText);
+    expect(JSON.parse(out[0].content).text).toMatch(/^Sorry/); // the customer never sees the provider's text
     expect(out[0].platform_id).toBe('chan-1');
     expect(out[0].channel_type).toBe('discord');
     // No re-wrap nudge — an error result must not re-hammer the gateway.
