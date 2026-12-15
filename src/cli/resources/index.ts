@@ -17,3 +17,4 @@ import './sessions.js';
 import './tasks.js';
 import './notify.js';
 import './court.js';
+import './gujhc.js';

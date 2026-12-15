@@ -1,0 +1,70 @@
+/**
+ * Gujarat High Court online display board
+ * (https://gujarathighcourt.nic.in/boarddisplay): one row per sitting court,
+ *   COURT No | CORAM | Sr.No | CASE DETAILS
+ * e.g. 5455 | NSK,J | 19 | R/SCA/17115/2026. The page refreshes the table every
+ * 60 s. Courts are matched by their number (the cause list gives it for every
+ * matter), never by the judges' initials, which are spelled inconsistently
+ * ("AS ,J, NMT,J").
+ */
+
+export const BOARD_URL = 'https://gujarathighcourt.nic.in/boarddisplay';
+
+export interface BoardRow {
+  court: string;
+  coram: string;
+  sr: number | null; // null when the court shows no serial ("---", mentioning, rising)
+  srText: string;
+  details: string;
+}
+
+export interface Board {
+  date: string | null; // DD/MM/YYYY shown on the board
+  rows: BoardRow[];
+}
+
+const cellText = (html: string) =>
+  html
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/**
+ * Parse the board page. Throws when the page doesn't look like the board at
+ * all (site down, error page, layout changed), so a watch can say it couldn't
+ * read the board instead of reporting "nothing yet".
+ */
+export function parseBoard(html: string): Board {
+  if (!/Online Display Board/i.test(html) || !/<th[^>]*>\s*<b[^>]*>\s*COURT No/i.test(html)) {
+    throw new Error('The High Court display board page could not be read (unexpected page).');
+  }
+  const date = html.match(/Date\s*::\s*(\d\d\/\d\d\/\d{4})/)?.[1] ?? null;
+  const rows: BoardRow[] = [];
+  for (const tr of html.matchAll(/<tr[^>]*class=['"]disprow['"][^>]*>([\s\S]*?)<\/tr>/g)) {
+    const cells = [...tr[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((c) => cellText(c[1]));
+    if (cells.length < 3) continue;
+    const [court, coram, srText, details = ''] = cells;
+    const n = srText.match(/^\s*(\d{1,4})\b/);
+    rows.push({ court: court.trim(), coram, sr: n ? Number(n[1]) : null, srText, details });
+  }
+  return { date, rows };
+}
+
+type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
+
+export async function fetchBoard(fetchImpl: FetchLike = fetch): Promise<Board> {
+  const res = await fetchImpl(`${BOARD_URL}?nocache=${Date.now()}`, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (Miroflow board watch)', 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+    signal: AbortSignal.timeout(25_000),
+  });
+  if (!res.ok) throw new Error(`The High Court display board answered ${res.status}.`);
+  return parseBoard(await res.text());
+}
+
+/** Today's date in India as DD/MM/YYYY (the board's format). */
+export function istBoardDate(now: Date): string {
+  const d = new Date(now.getTime() + 330 * 60_000).toISOString();
+  return `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}`;
+}

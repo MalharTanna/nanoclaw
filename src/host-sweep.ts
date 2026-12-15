@@ -168,6 +168,14 @@ async function sweep(): Promise<void> {
   }
   // MODULE-HOOK:approvals-reason-sweep:end
 
+  // Gujarat High Court board watches and daily cause-list routines (no-op when none are set).
+  try {
+    const { tick } = await import('./modules/gujhc/watch.js');
+    await tick();
+  } catch (err) {
+    log.error('High Court watch sweep failed', { err });
+  }
+
   setTimeout(sweep, SWEEP_INTERVAL_MS);
 }
 

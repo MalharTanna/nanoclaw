@@ -1,0 +1,396 @@
+/**
+ * Gujarat High Court cause list, read from the official "complete cause list"
+ * PDF that the case-status portal serves for a date (no captcha, no login):
+ * gujarathc-casestatus.nic.in/gujarathc/printBoard with listflag=5.
+ *
+ * The PDF is laid out in columns (SNO, CASE DETAILS, NAME OF PARTIES, NAME OF
+ * ADVOCATES, REMARKS). Every page starts with
+ *   "LIST DATE: 15/12/2026   CORAM: NSK,J   COURT: 5455"
+ * and a matter starts on a line "<sr> <case no>". One court can hold several
+ * boards in a day, each numbered from 1 (main board, then e.g. a fresh-matters
+ * or old-stayed board), each opened by a SNO header after a totals table.
+ *
+ * Words are read with their positions (pdftotext -bbox) and put into those
+ * columns by where they sit, so a party name running into the advocates
+ * column can't be mixed up with it. Then an advocate's matters are found by
+ * any spelling of the name.
+ */
+import { execFile } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+export const PORTAL = 'https://gujarathc-casestatus.nic.in/gujarathc';
+
+export interface Row {
+  sno: string;
+  caseCol: string;
+  parties: string;
+  advocates: string;
+  remarks: string;
+}
+
+export interface Matter {
+  court: string; // court code, the board's "COURT No", e.g. 5455
+  coram: string; // judges' short names as on the board, e.g. "NSK,J"
+  board: number; // which of the court's boards this day (1 = first)
+  boardTitle: string; // first heading of that board, e.g. "URGENT MATTER - ON THE TOP OF THE BOARD"
+  heading: string; // section heading the matter sits under, e.g. "FRESH MATTERS"
+  sr: number;
+  caseNo: string;
+  connected: string[]; // other case numbers listed under the same serial
+  district: string | null;
+  rows: Row[];
+  closed?: boolean; // lower-court details started: later lines are not the matter's own
+}
+
+export interface Causelist {
+  listDate: string; // DD/MM/YYYY
+  createdAt: string | null; // "2026-12-14T21:11:37+05:30", from the PDF
+  courts: Record<string, string>; // court -> coram
+  matters: Matter[];
+}
+
+const CASE_NO = String.raw`[A-Z][A-Z0-9.()&\-]*(?:\/[A-Z0-9.()&\-]+)*\/\d+\/\d{4}`;
+const CASE_AT_START = new RegExp(String.raw`^(${CASE_NO})\b`);
+const DISTRICT = /^\(([A-Z][A-Z .&-]+)\)$/;
+const HEADING =
+  /^(URGENT|FRESH|FOR |NOTICE|ON THE TOP|AT THE BOTTOM|DIRECTION|ADMISSION|SUPREME|STUDENTS|EDUCATION|OLD STAYED|LOWER COURT|CRITICALLY|CANCELLATION|ADJOURNED|PART HEARD|SPECIAL|MAINTENANCE)/;
+
+interface Word {
+  x: number;
+  y: number;
+  text: string;
+}
+
+const decode = (s: string) =>
+  s
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+
+/** Pages of words from `pdftotext -bbox` output. */
+export function bboxPages(html: string): Word[][] {
+  const pages: Word[][] = [];
+  for (const page of html.split('<page ').slice(1)) {
+    const words: Word[] = [];
+    for (const m of page.matchAll(/<word xMin="([\d.]+)" yMin="([\d.]+)"[^>]*>([^<]*)<\/word>/g)) {
+      words.push({ x: Number(m[1]), y: Number(m[2]), text: decode(m[3]) });
+    }
+    pages.push(words);
+  }
+  return pages;
+}
+
+/** Words grouped into printed lines, top to bottom, each left to right. */
+function lines(words: Word[]): Word[][] {
+  const sorted = [...words].sort((a, b) => a.y - b.y || a.x - b.x);
+  const out: Word[][] = [];
+  for (const w of sorted) {
+    const last = out[out.length - 1];
+    if (last && Math.abs(last[0].y - w.y) < 2.5) last.push(w);
+    else out.push([w]);
+  }
+  for (const l of out) l.sort((a, b) => a.x - b.x);
+  return out;
+}
+
+interface Columns {
+  caseX: number;
+  partiesX: number;
+  advocatesX: number;
+  remarksX: number;
+}
+
+/**
+ * Column starts for a page, from where its "SNO" title sits. The titles are
+ * centred over their columns, but the data columns start at fixed distances
+ * from SNO on every page (the list is one fixed-width table; odd and even
+ * pages are only shifted sideways): case +24, parties +161, advocates +292,
+ * remarks +423. The bounds below leave a margin either side of those.
+ */
+function columnsOf(line: Word[]): Columns | null {
+  const t = line.map((w) => w.text);
+  const sno = line[t.indexOf('SNO')];
+  if (!sno || !t.includes('CASE') || !t.includes('PARTIES') || !t.includes('ADVOCATES') || !t.includes('REMARKS'))
+    return null;
+  return { caseX: sno.x + 16, partiesX: sno.x + 150, advocatesX: sno.x + 282, remarksX: sno.x + 413 };
+}
+
+function rowOf(line: Word[], col: Columns): Row {
+  const pick = (from: number, to: number) =>
+    line
+      .filter((w) => w.x >= from && w.x < to)
+      .map((w) => w.text)
+      .join(' ');
+  return {
+    sno: pick(-1, col.caseX),
+    caseCol: pick(col.caseX, col.partiesX),
+    parties: pick(col.partiesX, col.advocatesX),
+    advocates: pick(col.advocatesX, col.remarksX),
+    remarks: pick(col.remarksX, 10_000),
+  };
+}
+
+/** Parse the complete cause list from `pdftotext -bbox` output. */
+export function parseCauselist(html: string, createdAt: string | null = null): Causelist {
+  const meta = html.match(/<meta name="CreationDate" content="([^"]+)"/);
+  let listDate = '';
+  const courts: Record<string, string> = {};
+  const matters: Matter[] = [];
+  let court = '';
+  let coram = '';
+  let col: Columns | null = null;
+  let board = 0;
+  let boardTitle = '';
+  let heading = '';
+  let current: Matter | null = null;
+  let newBoard = false;
+  let lastSr = 0;
+
+  for (const words of bboxPages(html)) {
+    for (const line of lines(words)) {
+      const text = line.map((w) => w.text).join(' ');
+      const h = text.match(/LIST DATE:\s*(\d\d\/\d\d\/\d{4}).*?CORAM:\s*(.*?)\s*COURT:\s*(\d+)/);
+      if (h) {
+        listDate ||= h[1];
+        if (h[3] !== court) {
+          court = h[3];
+          board = 0;
+          lastSr = 0;
+          current = null;
+          heading = '';
+        }
+        coram = h[2].trim();
+        courts[court] = coram;
+        continue;
+      }
+      const c = columnsOf(line);
+      if (c) {
+        col = c;
+        newBoard = true;
+        continue;
+      }
+      if (!court || !col || /^IT CELL\b|Page \d+ of \d+/.test(text)) continue;
+      const row = rowOf(line, col);
+      const caseM = row.caseCol.match(CASE_AT_START);
+      if (/^\d{1,4}$/.test(row.sno) && caseM) {
+        const sr = Number(row.sno);
+        if (board === 0 || sr < lastSr || (newBoard && sr <= lastSr)) {
+          board += 1;
+          boardTitle = heading;
+        }
+        newBoard = false;
+        lastSr = sr;
+        current = {
+          court,
+          coram,
+          board,
+          boardTitle,
+          heading,
+          sr,
+          caseNo: caseM[1],
+          connected: [],
+          district: null,
+          rows: [row],
+        };
+        matters.push(current);
+        continue;
+      }
+      // A section heading sits across the middle of the page, never in the advocates or remarks columns alone.
+      if (!row.sno && !row.caseCol && line[0].x < col.advocatesX && HEADING.test(text) && !/\d/.test(text)) {
+        heading = text.replace(/\s+/g, ' ').trim();
+        if (newBoard || board === 0) boardTitle = heading;
+        continue;
+      }
+      if (!current) continue;
+      // Lower-court details printed under some matters ("Title- ... Status- ...") are not part of the parties.
+      if (/\bTitle-|\bStatus-|Court details/.test(text)) current.closed = true;
+      if (current.closed) continue;
+      const conn = row.caseCol.match(CASE_AT_START);
+      if (conn && !row.sno && conn[1] !== current.caseNo && !current.connected.includes(conn[1]))
+        current.connected.push(conn[1]);
+      const d = row.caseCol.match(DISTRICT);
+      if (d && !current.district) current.district = d[1].trim();
+      current.rows.push(row);
+    }
+  }
+  // Never fail quietly: a list with courts but no matters means the layout changed.
+  if (Object.keys(courts).length > 0 && matters.length === 0) {
+    throw new Error(
+      'Could not read the cause list: its layout has changed. Tell the person the list could not be read, and do not guess.',
+    );
+  }
+  return { listDate, createdAt: createdAt ?? meta?.[1] ?? null, courts, matters };
+}
+
+// ─────────────────────────────── Finding an advocate ───────────────────────────────
+
+const norm = (s: string) =>
+  s
+    .toUpperCase()
+    .replace(/[.,]/g, ' ')
+    .replace(/\b(MR|MS|MRS|DR|ADV|ADVOCATE|SHRI|SMT)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/**
+ * Spellings to look for: what the person gave, plus the usual variants of a
+ * first name ("NISHITH"/"NISHIT"), and initials ("N P ACHARYA"). A middle
+ * initial may be missing in the list too.
+ */
+export function nameVariants(names: string[]): string[] {
+  const out = new Set<string>();
+  for (const raw of names) {
+    const n = norm(raw);
+    if (!n) continue;
+    out.add(n);
+    const parts = n.split(' ');
+    if (parts.length < 2) continue;
+    const [first, ...rest] = parts;
+    const last = rest[rest.length - 1];
+    const middle = rest.slice(0, -1);
+    const firsts = new Set([first]);
+    if (first.length > 3 && first.endsWith('H')) firsts.add(first.slice(0, -1));
+    else if (first.length > 3) firsts.add(`${first}H`);
+    for (const f of firsts) {
+      out.add([f, ...middle, last].join(' '));
+      out.add([f, last].join(' '));
+      if (middle.length) out.add([f[0], ...middle.map((x) => x[0]), last].join(' '));
+    }
+  }
+  return [...out].filter((v) => v.split(' ').length >= 2);
+}
+
+export interface Hit {
+  matter: Matter;
+  side: 'petitioner' | 'respondent';
+}
+
+/** The matters an advocate appears in, by any of the given spellings, each once. */
+export function findAdvocate(list: Causelist, names: string[]): Hit[] {
+  const variants = nameVariants(names).map((v) => new RegExp(`(^|[^A-Z])${v.replace(/ /g, '\\s+')}([^A-Z]|$)`));
+  const matches = (s: string) => variants.some((re) => re.test(norm(s)));
+  const hits: Hit[] = [];
+  for (const matter of list.matters) {
+    const vs = matter.rows.findIndex((r) => /^V\/S$/.test(r.parties.trim()));
+    const petRows = vs < 0 ? matter.rows : matter.rows.slice(0, vs);
+    const resRows = vs < 0 ? [] : matter.rows.slice(vs);
+    // Advocate names can wrap onto the next line: search each side's column as one text.
+    if (matches(petRows.map((r) => r.advocates).join(' '))) hits.push({ matter, side: 'petitioner' });
+    else if (matches(resRows.map((r) => r.advocates).join(' '))) hits.push({ matter, side: 'respondent' });
+  }
+  return hits;
+}
+
+/** "PETITIONER vs RESPONDENT", from the party column. */
+export function partiesOf(m: Matter): string {
+  const pet: string[] = [];
+  const res: string[] = [];
+  let afterVs = false;
+  for (const r of m.rows) {
+    const t = r.parties.trim();
+    if (!t) continue;
+    if (/^V\/S$/.test(t)) {
+      afterVs = true;
+      continue;
+    }
+    (afterVs ? res : pet).push(t);
+  }
+  const join = (a: string[]) => a.join(' ').replace(/\s+/g, ' ').trim();
+  return res.length ? `${join(pet)} vs ${join(res)}` : join(pet);
+}
+
+/** What the matter is listed for, from the remarks column (e.g. "FOR QUASHING & SET ASIDE FIR/ORDER"). */
+export function purposeOf(m: Matter): string {
+  return m.rows
+    .map((r) => r.remarks.trim())
+    .filter((t) => t && !/^Rs\.?\s*[\d.]+$/.test(t))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// ─────────────────────────────── Fetching ───────────────────────────────
+
+type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
+
+/** DD/MM/YYYY for an ISO date (YYYY-MM-DD). */
+export const portalDate = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
+
+/**
+ * Download the complete cause list PDF for a date. Null when the court has not
+ * published it (yet): the portal then answers with no PDF.
+ */
+export async function fetchCompleteCauselistPdf(isoDate: string, fetchImpl: FetchLike = fetch): Promise<Buffer | null> {
+  const ua = { 'User-Agent': 'Mozilla/5.0 (Miroflow cause-list reader)' };
+  // The portal keeps a session: open it, then load the date's court list, then ask for the PDF.
+  const jar = new Map<string, string>();
+  const keep = (res: Response) => {
+    const raw =
+      typeof res.headers.getSetCookie === 'function'
+        ? res.headers.getSetCookie()
+        : (res.headers.get('set-cookie') ?? '').split(/,(?=\s*\w+=)/);
+    for (const c of raw) {
+      const [pair] = c.split(';');
+      const i = pair.indexOf('=');
+      if (i > 0) jar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
+    }
+  };
+  const cookie = () => [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
+  keep(await fetchImpl(`${PORTAL}/`, { headers: ua, signal: AbortSignal.timeout(30_000) }));
+  const day = await fetchImpl(`${PORTAL}/GetCauseListData`, {
+    method: 'POST',
+    headers: { ...ua, 'Content-Type': 'application/x-www-form-urlencoded', Referer: `${PORTAL}/`, Cookie: cookie() },
+    body: new URLSearchParams({ listingdate: portalDate(isoDate), dummy: 'Y' }),
+    signal: AbortSignal.timeout(60_000),
+  });
+  keep(day);
+  const dayJson = (await day.json().catch(() => null)) as {
+    finaldata?: Array<{ ERRORS?: unknown; courtdata?: unknown[] }>;
+  } | null;
+  // No courts for the date: the list isn't published (or the court isn't sitting).
+  if (!dayJson?.finaldata?.[0] || dayJson.finaldata[0].ERRORS !== undefined || !dayJson.finaldata[0].courtdata?.length)
+    return null;
+  const body = new URLSearchParams({
+    coram: '',
+    coramOrder: '',
+    sidecode: '',
+    listflag: '5',
+    courtcode: '0',
+    courtroom: 'empty-undefined-undefined',
+    listingdate: portalDate(isoDate),
+    advocatecodeval: '',
+    advocatenameval: '',
+    ccinval: '',
+    download_token: '',
+  });
+  const res = await fetchImpl(`${PORTAL}/printBoard`, {
+    method: 'POST',
+    headers: { ...ua, 'Content-Type': 'application/x-www-form-urlencoded', Referer: `${PORTAL}/`, Cookie: cookie() },
+    body,
+    signal: AbortSignal.timeout(180_000),
+  });
+  if (!res.ok) throw new Error(`The High Court portal answered ${res.status}.`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 1000 || buf.subarray(0, 4).toString() !== '%PDF') return null;
+  return buf;
+}
+
+/** `pdftotext -bbox` (every word with its position), from a buffer. */
+export async function pdfWords(pdf: Buffer): Promise<string> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gujhc-'));
+  const file = path.join(dir, 'list.pdf');
+  try {
+    fs.writeFileSync(file, pdf);
+    return await new Promise<string>((resolve, reject) =>
+      execFile('pdftotext', ['-bbox', file, '-'], { maxBuffer: 64 * 1024 * 1024, timeout: 120_000 }, (err, out) =>
+        err ? reject(err) : resolve(out),
+      ),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}

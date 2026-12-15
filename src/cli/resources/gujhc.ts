@@ -1,0 +1,426 @@
+/**
+ * Gujarat High Court: complete cause list by advocate, the live display board,
+ * board watches and daily routines. The host does the reading and the
+ * watching (src/modules/gujhc/), so the agent never writes its own scripts for
+ * these.
+ *
+ *   ncl hc causelist --advocate "Nishith P Acharya" [--alias "Nishit Acharya"] [--date 2026-12-15]
+ *   ncl hc board [--court 5455,5448]
+ *   ncl hc watch --matters 5455/22,5447/71 [--before 10,5] [--at 5455:10,15] [--from 11:00 --to 17:00] [--date ..] [--mention @9198..]
+ *   ncl hc watches | ncl hc unwatch --id <id>
+ *   ncl hc follow --advocate "Nishith P Acharya" [--alias ..] [--before 10,5] [--from 11:00 --to 17:00] [--mention @9198..]
+ *   ncl hc follows | ncl hc unfollow --id <id>
+ *
+ * Watches and follows belong to the chat they were set in.
+ */
+import { getDestinationByTarget } from '../../modules/agent-to-agent/db/agent-destinations.js';
+import { fetchBoard, istBoardDate } from '../../modules/gujhc/board.js';
+import { findAdvocate, nameVariants, partiesOf, purposeOf } from '../../modules/gujhc/causelist.js';
+import {
+  istDate,
+  istTime,
+  listMessage,
+  loadState,
+  newId,
+  nextCourtDay,
+  niceDate,
+  readCauselist,
+  saveState,
+  watchFromHits,
+  type Follow,
+  type Watch,
+  type WatchItem,
+} from '../../modules/gujhc/watch.js';
+import { registerResource } from '../crud.js';
+import type { CallerContext } from '../frame.js';
+
+const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+
+function groupOf(args: Record<string, unknown>, ctx: CallerContext): string {
+  const g = ctx.caller === 'agent' ? ctx.agentGroupId : str(args.group);
+  if (!g || !/^[A-Za-z0-9_-]{1,80}$/.test(g)) throw new Error('--group is required');
+  return g;
+}
+
+/** The chat the command came from, as the agent group's destination name. */
+function chatOf(group: string, args: Record<string, unknown>, ctx: CallerContext): string {
+  if (ctx.caller !== 'agent') {
+    const d = str(args.destination);
+    if (!d) throw new Error('--destination is required');
+    return d;
+  }
+  const mg = ctx.messagingGroupId;
+  const dest = mg ? getDestinationByTarget(group, 'channel', mg)?.local_name : undefined;
+  if (!dest) throw new Error('Run this from the chat the alerts should go to.');
+  return dest;
+}
+
+function numbers(v: unknown, what: string): number[] {
+  const s = str(v);
+  if (!s) return [];
+  const out = s
+    .split(/[,\s]+/)
+    .filter(Boolean)
+    .map(Number);
+  if (out.some((n) => !Number.isInteger(n) || n < 1 || n > 999)) throw new Error(`${what}: whole numbers, e.g. 10,5`);
+  return [...new Set(out)];
+}
+
+function time(v: unknown, fallback: string): string {
+  const s = str(v) ?? fallback;
+  const m = s.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) throw new Error(`Time like 11:00 or 17:30 (24-hour), got "${s}"`);
+  return `${m[1].padStart(2, '0')}:${m[2]}`;
+}
+
+function mentionOf(v: unknown): string | undefined {
+  const s = str(v);
+  if (!s) return undefined;
+  const digits = s.replace(/[^\d]/g, '');
+  if (digits.length < 10 || digits.length > 15)
+    throw new Error("--mention: the person's number as tagged in the chat, e.g. @919876543210");
+  return `@${digits}`;
+}
+
+function names(args: Record<string, unknown>): string[] {
+  const main = str(args.advocate);
+  if (!main) throw new Error('--advocate is required, e.g. "Nishith P Acharya"');
+  const alias = str(args.alias);
+  return [main, ...(alias ? alias.split(/\s*;\s*/) : [])];
+}
+
+function isoDateArg(v: unknown, fallback: string): string {
+  const s = str(v) ?? fallback;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) throw new Error('--date as YYYY-MM-DD');
+  return s;
+}
+
+/** What the board shows right now for the watched courts: so a confirmation is a reading, not a promise. */
+async function boardNow(courts: string[]): Promise<Record<string, unknown>> {
+  try {
+    const board = await fetchBoard();
+    const now = new Date();
+    const today = board.date === istBoardDate(now);
+    return {
+      readable: true,
+      board_date: board.date,
+      shows_today: today,
+      courts: Object.fromEntries(
+        courts.map((c) => {
+          const row = board.rows.find((r) => r.court === c);
+          return [
+            c,
+            row
+              ? { sr: row.sr, coram: row.coram, shows: row.srText }
+              : today
+                ? 'not on the board right now'
+                : 'board not started today',
+          ];
+        }),
+      ),
+      checked_at: istTime(now),
+    };
+  } catch (err) {
+    return { readable: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+const CONFIRM_NOTE =
+  'Confirm to the person from this reading only: say what the board shows now (or that court has not started), when alerts will come, and that a summary comes at the end of the day. Never say a watch is "working" unless readable is true.';
+
+registerResource({
+  name: 'hc',
+  plural: 'hc',
+  table: '',
+  description:
+    'Gujarat High Court: complete cause list by advocate, live display board, board watches and daily routines. Use these, never your own scripts, for the Gujarat High Court.',
+  idColumn: 'id',
+  columns: [],
+  operations: {},
+  customOperations: {
+    causelist: {
+      access: 'open',
+      description:
+        "An advocate's matters in the Gujarat High Court complete cause list for a day (default: the next court day after today, or today before 10 AM). Finds every spelling (Nishith/Nishit, initials). Returns each matter's court, bench, serial, case number, parties, side and purpose, and when the list was published. published:false means the High Court hasn't put the list out yet: say so, never guess.",
+      args: [
+        {
+          name: 'advocate',
+          type: 'string',
+          required: true,
+          description: 'Advocate name as usually written, e.g. "Nishith P Acharya".',
+        },
+        { name: 'alias', type: 'string', description: 'Other spellings, separated by ";".' },
+        { name: 'date', type: 'string', description: 'YYYY-MM-DD.' },
+      ],
+      handler: async (args) => {
+        const now = new Date();
+        const fallback = istTime(now) < '10:00' ? istDate(now) : nextCourtDay(istDate(now));
+        const date = isoDateArg(args.date, fallback);
+        const n = names(args);
+        const list = await readCauselist(date);
+        if (!list)
+          return {
+            date,
+            published: false,
+            note: `The High Court has not published the cause list for ${niceDate(date)} yet.`,
+          };
+        const hits = findAdvocate(list, n);
+        return {
+          date,
+          published: true,
+          list_date: list.listDate,
+          published_at: list.createdAt,
+          searched_for: nameVariants(n),
+          count: hits.length,
+          matters: hits.map((h) => ({
+            court: h.matter.court,
+            coram: h.matter.coram,
+            board: h.matter.board,
+            sr: h.matter.sr,
+            case_no: h.matter.caseNo,
+            connected: h.matter.connected,
+            district: h.matter.district,
+            parties: partiesOf(h.matter),
+            side: h.side,
+            heading: h.matter.heading,
+            purpose: purposeOf(h.matter),
+          })),
+          message: listMessage(n, date, list, hits),
+          note: 'Send `message` as it is (or shorten it), keeping every matter. Do not drop or invent matters.',
+        };
+      },
+    },
+    board: {
+      access: 'open',
+      description:
+        'The live Gujarat High Court display board now: the serial each court is at. --court limits it to some courts.',
+      args: [{ name: 'court', type: 'string', description: 'Court numbers, comma-separated, e.g. 5455,5448.' }],
+      handler: async (args) => {
+        const board = await fetchBoard();
+        const wanted = str(args.court)
+          ?.split(/[,\s]+/)
+          .filter(Boolean);
+        const rows = wanted ? board.rows.filter((r) => wanted.includes(r.court)) : board.rows;
+        return {
+          board_date: board.date,
+          shows_today: board.date === istBoardDate(new Date()),
+          checked_at: istTime(new Date()),
+          rows,
+        };
+      },
+    },
+    watch: {
+      access: 'open',
+      description:
+        "Watch matters on a day's board (default today): alerts when a court is N matters away (--before 10,5) and when it reaches the matter; or when a court crosses serials (--at 5455:10,15;5448:20). Runs from --from to --to (default 10:30 to 17:30), checks every 2 minutes, one message per check, says so if the board cannot be read, and sends a summary at the end. Get courts and serials from `ncl hc causelist`, never from memory.",
+      args: [
+        { name: 'matters', type: 'string', description: 'court/serial pairs, e.g. 5455/22,5447/71.' },
+        { name: 'before', type: 'string', description: 'Alert this many matters before, e.g. 10,5.' },
+        { name: 'at', type: 'string', description: 'Serial thresholds per court, e.g. 5455:10,15;5448:10,20.' },
+        { name: 'date', type: 'string', description: 'YYYY-MM-DD (default today).' },
+        { name: 'from', type: 'string', description: 'Start, e.g. 11:00.' },
+        { name: 'to', type: 'string', description: 'End, e.g. 17:00.' },
+        { name: 'mention', type: 'string', description: 'Number to tag in alerts, e.g. @919876543210.' },
+      ],
+      handler: async (args, ctx) => {
+        const group = groupOf(args, ctx);
+        const destination = chatOf(group, args, ctx);
+        const before = numbers(args.before, '--before');
+        const items: WatchItem[] = [];
+        for (const pair of (str(args.matters) ?? '').split(/[,\s]+/).filter(Boolean)) {
+          const m = pair.match(/^(\d{3,6})[/:](\d{1,4})$/);
+          if (!m) throw new Error(`--matters: court/serial like 5455/22, got "${pair}"`);
+          items.push({ court: m[1], sr: Number(m[2]), before: before.length ? before : [10, 5], at: [], fired: [] });
+        }
+        for (const part of (str(args.at) ?? '')
+          .split(';')
+          .map((x) => x.trim())
+          .filter(Boolean)) {
+          const m = part.match(/^(\d{3,6}):([\d,\s]+)$/);
+          if (!m) throw new Error(`--at: court:serials like 5455:10,15, got "${part}"`);
+          items.push({ court: m[1], sr: 0, before: [], at: numbers(m[2], '--at'), fired: [] });
+        }
+        if (items.length === 0) throw new Error('Give --matters (court/serial) and/or --at (court:serials).');
+        const now = new Date();
+        const w: Watch = {
+          id: newId('w'),
+          agentGroupId: group,
+          destination,
+          date: isoDateArg(args.date, istDate(now)),
+          from: time(args.from, '10:30'),
+          to: time(args.to, '17:30'),
+          mention: mentionOf(args.mention),
+          items,
+          createdAt: now.toISOString(),
+          failures: 0,
+          noticed: [],
+        };
+        if (w.from >= w.to) throw new Error('--from must be before --to');
+        const state = loadState();
+        state.watches.push(w);
+        saveState(state);
+        return {
+          id: w.id,
+          date: w.date,
+          from: w.from,
+          to: w.to,
+          items: w.items.map(({ court, sr, before: b, at }) => ({ court, sr, before: b, at })),
+          board_now: await boardNow([...new Set(items.map((i) => i.court))]),
+          note: CONFIRM_NOTE,
+        };
+      },
+    },
+    watches: {
+      access: 'open',
+      description: "This chat's board watches, with what each has seen and sent.",
+      args: [],
+      handler: async (args, ctx) => {
+        const group = groupOf(args, ctx);
+        const destination = chatOf(group, args, ctx);
+        return loadState().watches.filter((w) => w.agentGroupId === group && w.destination === destination);
+      },
+    },
+    unwatch: {
+      access: 'open',
+      description: 'Stop a board watch.',
+      args: [{ name: 'id', type: 'string', required: true, description: 'Watch id from `ncl hc watches`.' }],
+      handler: async (args, ctx) => {
+        const group = groupOf(args, ctx);
+        const destination = chatOf(group, args, ctx);
+        const state = loadState();
+        const before = state.watches.length;
+        state.watches = state.watches.filter(
+          (w) => !(w.id === str(args.id) && w.agentGroupId === group && w.destination === destination),
+        );
+        if (state.watches.length === before) throw new Error('No such watch in this chat.');
+        saveState(state);
+        return { stopped: str(args.id) };
+      },
+    },
+    follow: {
+      access: 'open',
+      description:
+        "Daily routine for an advocate: every court-day evening (Friday: Monday) read the next court day's complete cause list, post their matters here, and set that day's board alerts (--before 10,5 by default). If the list isn't published yet it keeps trying and says so. Also runs once now for the next court day.",
+      args: [
+        { name: 'advocate', type: 'string', required: true, description: 'e.g. "Nishith P Acharya".' },
+        { name: 'alias', type: 'string', description: 'Other spellings, separated by ";".' },
+        {
+          name: 'before',
+          type: 'string',
+          description: 'Alert this many matters before, e.g. 10,5. "0" for no alerts.',
+        },
+        { name: 'from', type: 'string', description: 'Alerts from, e.g. 11:00.' },
+        { name: 'to', type: 'string', description: 'Alerts until, e.g. 17:00.' },
+        { name: 'run_at', type: 'string', description: "When to read the next day's list (default 19:00)." },
+        { name: 'mention', type: 'string', description: 'Number to tag, e.g. @919876543210.' },
+      ],
+      handler: async (args, ctx) => {
+        const group = groupOf(args, ctx);
+        const destination = chatOf(group, args, ctx);
+        const n = names(args);
+        const beforeRaw = str(args.before);
+        const before = beforeRaw === '0' ? [] : numbers(args.before, '--before');
+        const now = new Date();
+        const f: Follow = {
+          id: newId('f'),
+          agentGroupId: group,
+          destination,
+          names: n,
+          mention: mentionOf(args.mention),
+          before: beforeRaw === '0' ? [] : before.length ? before : [10, 5],
+          from: time(args.from, '10:30'),
+          to: time(args.to, '17:30'),
+          runAt: time(args.run_at, '19:00'),
+          done: [],
+          createdAt: now.toISOString(),
+        };
+        const state = loadState();
+        // One routine per advocate per chat: a new one replaces the old.
+        state.follows = state.follows.filter(
+          (x) =>
+            !(
+              x.agentGroupId === group &&
+              x.destination === destination &&
+              x.names[0].toUpperCase() === n[0].toUpperCase()
+            ),
+        );
+        state.follows.push(f);
+        // Run once now for the next court day (or today before 10 AM), so the person sees it working.
+        const target =
+          istTime(now) < '10:00' && ![0, 6].includes(new Date(`${istDate(now)}T12:00:00Z`).getUTCDay())
+            ? istDate(now)
+            : nextCourtDay(istDate(now));
+        let first: Record<string, unknown>;
+        try {
+          const list = await readCauselist(target);
+          if (!list) {
+            first = {
+              date: target,
+              published: false,
+              note: `The list for ${niceDate(target)} is not out yet; the routine will post it when it is.`,
+            };
+            f.retry = { target, nextAt: new Date(now.getTime() + 30 * 60_000).toISOString(), told: false };
+          } else {
+            const hits = findAdvocate(list, n);
+            state.watches = state.watches.filter((w) => !(w.followId === f.id && w.date === target));
+            if (hits.length > 0 && f.before.length > 0) state.watches.push(watchFromHits(f, target, hits, now));
+            f.done.push(target);
+            first = {
+              date: target,
+              published: true,
+              count: hits.length,
+              message: listMessage(n, target, list, hits),
+              alerts_set: hits.length > 0 && f.before.length > 0,
+            };
+          }
+        } catch (err) {
+          first = {
+            date: target,
+            error: err instanceof Error ? err.message : String(err),
+            note: 'The routine is saved and will retry; tell the person the list could not be read just now.',
+          };
+          f.retry = { target, nextAt: new Date(now.getTime() + 30 * 60_000).toISOString(), told: false };
+        }
+        saveState(state);
+        return {
+          id: f.id,
+          advocate: n[0],
+          searching_for: nameVariants(n),
+          runs: `every court-day evening at ${f.runAt} for the next court day (Friday: Monday)`,
+          alerts: f.before.length ? `${f.before.join(' and ')} matters before, ${f.from}-${f.to}` : 'none',
+          first_run: first,
+          note: 'Send first_run.message if present, then confirm the routine in one line. If first_run has an error, say the list could not be read just now and that it will retry.',
+        };
+      },
+    },
+    follows: {
+      access: 'open',
+      description: "This chat's daily cause-list routines.",
+      args: [],
+      handler: async (args, ctx) => {
+        const group = groupOf(args, ctx);
+        const destination = chatOf(group, args, ctx);
+        return loadState().follows.filter((f) => f.agentGroupId === group && f.destination === destination);
+      },
+    },
+    unfollow: {
+      access: 'open',
+      description: 'Stop a daily cause-list routine (and its upcoming watches).',
+      args: [{ name: 'id', type: 'string', required: true, description: 'Routine id from `ncl hc follows`.' }],
+      handler: async (args, ctx) => {
+        const group = groupOf(args, ctx);
+        const destination = chatOf(group, args, ctx);
+        const id = str(args.id);
+        const state = loadState();
+        const before = state.follows.length;
+        state.follows = state.follows.filter(
+          (f) => !(f.id === id && f.agentGroupId === group && f.destination === destination),
+        );
+        if (state.follows.length === before) throw new Error('No such routine in this chat.');
+        state.watches = state.watches.filter((w) => w.followId !== id);
+        saveState(state);
+        return { stopped: id };
+      },
+    },
+  },
+});
