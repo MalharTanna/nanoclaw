@@ -385,6 +385,11 @@ registerResource({
         { name: 'to', type: 'string', description: 'End, e.g. 22:00 (default 22:00).' },
         { name: 'days', type: 'string', description: 'Days, e.g. mon-sat (default) or mon-fri or all.' },
         { name: 'mention', type: 'string', description: 'Number to tag, e.g. @919876543210.' },
+        {
+          name: 'destination',
+          type: 'string',
+          description: 'Host only: the chat (destination name) when not run from a chat.',
+        },
       ],
       handler: async (args, ctx) => {
         const group = groupOf(args, ctx);
@@ -433,7 +438,13 @@ registerResource({
     'notice-watches': {
       access: 'open',
       description: "This chat's High Court notice watch, if any.",
-      args: [],
+      args: [
+        {
+          name: 'destination',
+          type: 'string',
+          description: 'Host only: the chat (destination name) when not run from a chat.',
+        },
+      ],
       handler: async (args, ctx) => {
         const group = groupOf(args, ctx);
         const destination = chatOf(group, args, ctx);
@@ -445,7 +456,13 @@ registerResource({
     'unwatch-notices': {
       access: 'open',
       description: 'Stop sending new High Court notices to this chat.',
-      args: [],
+      args: [
+        {
+          name: 'destination',
+          type: 'string',
+          description: 'Host only: the chat (destination name) when not run from a chat.',
+        },
+      ],
       handler: async (args, ctx) => {
         const group = groupOf(args, ctx);
         const destination = chatOf(group, args, ctx);
