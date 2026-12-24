@@ -65,6 +65,12 @@ describe('shared install (tenant-locked)', () => {
       const res = await dispatch({ id: c.name, command: c.name, args: { help: true } }, ctx);
       expect(res, c.name).toMatchObject({ ok: true });
     }
+    // The operator sets routines up from the server, naming the chat.
+    const host = await dispatch(
+      { id: 'h', command: 'hc-follows', args: { group: 'ag-1', destination: 'whatsapp-x' } },
+      { caller: 'host' },
+    );
+    expect(host).toMatchObject({ ok: true, data: [] });
     const denied = await dispatch({ id: 'x', command: 'groups-list', args: {} }, ctx);
     expect(denied).toMatchObject({ ok: false });
   });

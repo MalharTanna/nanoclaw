@@ -244,6 +244,11 @@ registerResource({
         "Watch matters on a day's board (default today): alerts when a court is N matters away (--before 10,5) and when it reaches the matter; or when a court crosses serials (--at 9:10,15;2:20). Runs from --from to --to (default 10:30 to 17:30), checks every 2 minutes, one message per check, says so if the board cannot be read, and sends a summary at the end. Get courts and serials from `ncl hc causelist`, never from memory.",
       args: [
         {
+          name: 'destination',
+          type: 'string',
+          description: 'From the server only: the chat to post in. In a chat it is always this chat.',
+        },
+        {
           name: 'matters',
           type: 'string',
           description:
@@ -369,7 +374,13 @@ registerResource({
     watches: {
       access: 'open',
       description: "This chat's board watches, with what each has seen and sent.",
-      args: [],
+      args: [
+        {
+          name: 'destination',
+          type: 'string',
+          description: 'From the server only: the chat to post in. In a chat it is always this chat.',
+        },
+      ],
       handler: async (args, ctx) => {
         const group = groupOf(args, ctx);
         const destination = chatOf(group, args, ctx);
@@ -379,7 +390,14 @@ registerResource({
     unwatch: {
       access: 'open',
       description: 'Stop a board watch.',
-      args: [{ name: 'id', type: 'string', required: true, description: 'Watch id from `ncl hc watches`.' }],
+      args: [
+        {
+          name: 'destination',
+          type: 'string',
+          description: 'From the server only: the chat to post in. In a chat it is always this chat.',
+        },
+        { name: 'id', type: 'string', required: true, description: 'Watch id from `ncl hc watches`.' },
+      ],
       handler: async (args, ctx) => {
         const group = groupOf(args, ctx);
         const destination = chatOf(group, args, ctx);
@@ -506,6 +524,11 @@ registerResource({
       description:
         "Daily routine for an advocate: every court-day evening (Friday: Monday) read the next court day's complete cause list, post their matters here, and set that day's board alerts (--before 10,5 by default). If the list isn't published yet it keeps trying and says so. Also runs once now for the next court day.",
       args: [
+        {
+          name: 'destination',
+          type: 'string',
+          description: 'From the server only: the chat to post in. In a chat it is always this chat.',
+        },
         { name: 'advocate', type: 'string', required: true, description: 'e.g. "Nishith P Acharya".' },
         { name: 'alias', type: 'string', description: 'Other spellings, separated by ";".' },
         {
@@ -600,7 +623,13 @@ registerResource({
     follows: {
       access: 'open',
       description: "This chat's daily cause-list routines.",
-      args: [],
+      args: [
+        {
+          name: 'destination',
+          type: 'string',
+          description: 'From the server only: the chat to post in. In a chat it is always this chat.',
+        },
+      ],
       handler: async (args, ctx) => {
         const group = groupOf(args, ctx);
         const destination = chatOf(group, args, ctx);
@@ -610,7 +639,14 @@ registerResource({
     unfollow: {
       access: 'open',
       description: 'Stop a daily cause-list routine (and its upcoming watches).',
-      args: [{ name: 'id', type: 'string', required: true, description: 'Routine id from `ncl hc follows`.' }],
+      args: [
+        {
+          name: 'destination',
+          type: 'string',
+          description: 'From the server only: the chat to post in. In a chat it is always this chat.',
+        },
+        { name: 'id', type: 'string', required: true, description: 'Routine id from `ncl hc follows`.' },
+      ],
       handler: async (args, ctx) => {
         const group = groupOf(args, ctx);
         const destination = chatOf(group, args, ctx);
