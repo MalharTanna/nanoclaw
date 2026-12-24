@@ -337,13 +337,15 @@ const norm = (s: string) =>
 
 /**
  * Spellings to look for: what the person gave, plus the usual variants of a
- * first name ("NISHITH"/"NISHIT"), and initials ("N P ACHARYA"). A middle
- * initial may be missing in the list too.
+ * first name ("NISHITH"/"NISHIT", without "bhai"/"ben"), and initials
+ * ("N P ACHARYA"). A middle initial may be missing in the list too. The other
+ * way round (no middle name given, "Dhruvin Bhuptani", while the list prints
+ * "DHRUVIN P BHUPTANI") is handled when matching, see namePatterns.
  */
 export function nameVariants(names: string[]): string[] {
   const out = new Set<string>();
   for (const raw of names) {
-    const n = norm(raw);
+    const n = queryName(raw);
     if (!n) continue;
     out.add(n);
     const parts = n.split(' ');
@@ -351,35 +353,99 @@ export function nameVariants(names: string[]): string[] {
     const [first, ...rest] = parts;
     const last = rest[rest.length - 1];
     const middle = rest.slice(0, -1);
-    const firsts = new Set([first]);
-    if (first.length > 3 && first.endsWith('H')) firsts.add(first.slice(0, -1));
-    else if (first.length > 3) firsts.add(`${first}H`);
+    const firsts = firstNames(first);
     for (const f of firsts) {
       out.add([f, ...middle, last].join(' '));
       out.add([f, last].join(' '));
-      if (middle.length) out.add([f[0], ...middle.map((x) => x[0]), last].join(' '));
+      if (middle.length) {
+        out.add([f, ...middle.map((x) => x[0]), last].join(' '));
+        out.add([f[0], ...middle.map((x) => x[0]), last].join(' '));
+      }
     }
   }
   return [...out].filter((v) => v.split(' ').length >= 2);
 }
 
+/** A name as typed by a person: "Dhruvin bhai Bhuptani" is DHRUVIN BHUPTANI. */
+const queryName = (s: string) =>
+  norm(s)
+    .replace(/\b(BHAI|BEN|SAHEB|SIR|JI)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/** "DHRUVINBHAI" is also DHRUVIN, "RITABEN" also RITA; "NISHITH" also NISHIT, and back. */
+function firstNames(first: string): Set<string> {
+  const out = new Set([first]);
+  const short = first.replace(/(BHAI|BEN)$/, '');
+  if (short.length > 2) out.add(short);
+  for (const f of [...out]) if (f.length > 3) out.add(f.endsWith('H') ? f.slice(0, -1) : `${f}H`);
+  return out;
+}
+
+/**
+ * What to search the advocates column for. The list nearly always prints a
+ * middle initial, and people nearly never say it: with only a first name and
+ * a surname, one middle name or up to two initials may stand between them.
+ * When a middle name IS given, another one is another person.
+ */
+function namePatterns(names: string[]): RegExp[] {
+  const noMiddle = new Set(names.map(queryName).filter((n) => n.split(' ').length === 2));
+  const loose = nameVariants([...noMiddle]);
+  const gap = '(?:\\s+[A-Z]{1,2}){0,2}\\s+|\\s+[A-Z]{3,}\\s+';
+  const wrap = (body: string) => new RegExp(`(?:^|[^A-Z])(${body})(?![A-Z])`);
+  return [
+    ...nameVariants(names).map((v) => wrap(v.replace(/ /g, '\\s+'))),
+    ...loose.map((v) => {
+      const [f, last] = v.split(' ');
+      return wrap(`${f}(?:${gap})${last}`);
+    }),
+  ];
+}
+
+/** Advocates printed in the list with the same surname: to offer when a name finds nothing. */
+export function similarNames(list: Causelist, names: string[], max = 6): string[] {
+  const surnames = new Set(names.map((n) => queryName(n).split(' ').pop()!).filter((s) => s.length > 2));
+  const count = new Map<string, number>();
+  for (const s of surnames) {
+    const re = new RegExp(`(?:^|[^A-Z])((?:[A-Z]+ ){1,2}${s})(?![A-Z])`, 'g');
+    for (const m of list.matters)
+      for (const hit of norm(m.rows.map((r) => r.advocates).join(' ')).matchAll(re))
+        count.set(hit[1], (count.get(hit[1]) ?? 0) + 1);
+  }
+  return [...count]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, max)
+    .map(([n]) => n);
+}
+
 export interface Hit {
   matter: Matter;
   side: 'petitioner' | 'respondent';
+  /** The advocate's name as the list prints it. */
+  printed: string;
 }
 
 /** The matters an advocate appears in, by any of the given spellings, each once. */
 export function findAdvocate(list: Causelist, names: string[]): Hit[] {
-  const variants = nameVariants(names).map((v) => new RegExp(`(^|[^A-Z])${v.replace(/ /g, '\\s+')}([^A-Z]|$)`));
-  const matches = (s: string) => variants.some((re) => re.test(norm(s)));
+  const patterns = namePatterns(names);
+  const find = (s: string): string | null => {
+    const n = norm(s);
+    for (const re of patterns) {
+      const m = re.exec(n);
+      if (m) return m[1];
+    }
+    return null;
+  };
   const hits: Hit[] = [];
   for (const matter of list.matters) {
     const vs = matter.rows.findIndex((r) => /^V\/S$/.test(r.parties.trim()));
     const petRows = vs < 0 ? matter.rows : matter.rows.slice(0, vs);
     const resRows = vs < 0 ? [] : matter.rows.slice(vs);
     // Advocate names can wrap onto the next line: search each side's column as one text.
-    if (matches(petRows.map((r) => r.advocates).join(' '))) hits.push({ matter, side: 'petitioner' });
-    else if (matches(resRows.map((r) => r.advocates).join(' '))) hits.push({ matter, side: 'respondent' });
+    const pet = find(petRows.map((r) => r.advocates).join(' '));
+    const res = pet ? null : find(resRows.map((r) => r.advocates).join(' '));
+    if (pet) hits.push({ matter, side: 'petitioner', printed: pet });
+    else if (res) hits.push({ matter, side: 'respondent', printed: res });
   }
   return hits;
 }

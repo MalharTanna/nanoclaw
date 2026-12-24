@@ -15,8 +15,8 @@
  */
 import { fetchNotices } from '../../modules/gujhc/notices.js';
 import { getDestinationByTarget } from '../../modules/agent-to-agent/db/agent-destinations.js';
-import { fetchBoard, istBoardDate } from '../../modules/gujhc/board.js';
-import { findAdvocate, nameVariants, partiesOf, purposeOf } from '../../modules/gujhc/causelist.js';
+import { courtOfJudge, fetchBoard, istBoardDate, joinJudgeCodes, type Board } from '../../modules/gujhc/board.js';
+import { findAdvocate, nameVariants, partiesOf, purposeOf, similarNames } from '../../modules/gujhc/causelist.js';
 import {
   istDate,
   istTime,
@@ -29,6 +29,7 @@ import {
   readCauselist,
   saveState,
   watchFromHits,
+  withRetry,
   type Follow,
   type Watch,
   type WatchItem,
@@ -181,6 +182,8 @@ registerResource({
           published_at: list.createdAt,
           searched_for: nameVariants(n),
           count: hits.length,
+          names_in_list: [...new Set(hits.map((h) => h.printed))],
+          ...(hits.length === 0 ? { similar_names: similarNames(list, n) } : {}),
           matters: hits.map((h) => ({
             court: h.matter.room ?? h.matter.court,
             court_code: h.matter.court,
@@ -208,13 +211,24 @@ registerResource({
       description:
         'The live Gujarat High Court display board now: the serial each court is at. --court limits it to some courts.',
       args: [
-        { name: 'court', type: 'string', description: 'Court numbers as on the board, comma-separated, e.g. 9,2.' },
+        {
+          name: 'court',
+          type: 'string',
+          description: 'Court numbers as on the board or judge codes, comma-separated, e.g. 9,2 or RTVJ,MJSJ.',
+        },
       ],
       handler: async (args) => {
-        const board = await fetchBoard();
-        const wanted = str(args.court)
-          ?.split(/[,\s]+/)
+        const board = await withRetry(() => fetchBoard());
+        // Court numbers as on the board, cause-list codes (5455) or judge codes (RTVJ).
+        const given = joinJudgeCodes(str(args.court) ?? '')
+          .split(/[,\s]+/)
           .filter(Boolean);
+        const rooms = given.some((c) => /^\d{4,}$/.test(c))
+          ? ((await readCauselist(istDate(new Date())))?.rooms ?? {})
+          : {};
+        const wanted = given.length
+          ? given.map((c) => (/^[A-Za-z]/.test(c) ? courtOfJudge(board.rows, c) : (rooms[c] ?? c)))
+          : null;
         const rows = wanted ? board.rows.filter((r) => wanted.includes(r.court)) : board.rows;
         return {
           board_date: board.date,
@@ -233,10 +247,10 @@ registerResource({
           name: 'matters',
           type: 'string',
           description:
-            'court/serial pairs as on the board, e.g. 9/22,1/71; add s1 for supplementary list 1 (9/14s1). Court codes like 5455 also work.',
+            'court/serial pairs as on the board, e.g. 9/22,1/71; add s1 for supplementary list 1 (9/14s1). Court codes like 5455 and judge codes as advocates write them (RTVJ/24) also work.',
         },
         { name: 'before', type: 'string', description: 'Alert this many matters before, e.g. 10,5.' },
-        { name: 'at', type: 'string', description: 'Serial thresholds per court, e.g. 9:10,15;2:10,20.' },
+        { name: 'at', type: 'string', description: 'Serial thresholds per court or judge code, e.g. 9:10,15;MJSJ:54.' },
         { name: 'date', type: 'string', description: 'YYYY-MM-DD (default today).' },
         { name: 'from', type: 'string', description: 'Start, e.g. 11:00.' },
         { name: 'to', type: 'string', description: 'End, e.g. 17:00.' },
@@ -259,7 +273,18 @@ registerResource({
         // The board shows court ROOM numbers ("9"); the cause list prints court codes (5455). Accept either,
         // and take the bench's full name from that day's cause list so every alert names the judge.
         let day: Awaited<ReturnType<typeof readCauselist>> | undefined;
-        const roomFor = async (court: string): Promise<{ court: string; code?: string; judge?: string }> => {
+        // Advocates name the judge, not the court ("RTV J"): find where that judge sits on today's board.
+        let live: Board | undefined;
+        const roomFor = async (given: string): Promise<{ court: string; code?: string; judge?: string }> => {
+          let court = given;
+          if (/^[A-Za-z]/.test(given)) {
+            live ??= await withRetry(() => fetchBoard());
+            if (live.date !== istBoardDate(new Date(`${date}T12:00:00+05:30`)))
+              throw new Error(
+                `Judge codes can only be looked up on the board of the day itself. For ${date} use watch_as from \`ncl hc causelist\`.`,
+              );
+            court = courtOfJudge(live.rows, given);
+          }
           if (day === undefined) day = await readCauselist(date).catch(() => null);
           const rooms = day?.rooms ?? {};
           const code = court.length <= 3 ? Object.keys(rooms).find((c) => rooms[c] === court) : court;
@@ -277,8 +302,10 @@ registerResource({
         const listOf = (kind?: string, n?: string) =>
           !kind ? 'DAILY' : `${kind.toLowerCase() === 's' ? 'SUPPLEMENTARY' : 'SEPARATE'}-${n}`;
         const items: WatchItem[] = [];
-        for (const pair of (str(args.matters) ?? '').split(/[,\s]+/).filter(Boolean)) {
-          const m = pair.match(/^(\d{1,6})[/:](\d{1,4})(?:([sp])(\d))?$/i);
+        for (const pair of joinJudgeCodes(str(args.matters) ?? '')
+          .split(/[,\s]+/)
+          .filter(Boolean)) {
+          const m = pair.match(/^(\d{1,6}|[A-Za-z]{2,8})[/:](\d{1,4})(?:([sp])(\d))?$/i);
           if (!m)
             throw new Error(
               `--matters: court/serial like 9/22 (court 9, Sr 22), 9/14s1 for Sr 14 of supplementary list 1, 9/3p1 for separate board 1; got "${pair}"`,
@@ -292,11 +319,11 @@ registerResource({
             fired: [],
           });
         }
-        for (const part of (str(args.at) ?? '')
+        for (const part of joinJudgeCodes(str(args.at) ?? '')
           .split(';')
           .map((x) => x.trim())
           .filter(Boolean)) {
-          const m = part.match(/^(\d{1,6}):([\d,\s]+)$/);
+          const m = part.match(/^(\d{1,6}|[A-Za-z]{2,8}):([\d,\s]+)$/);
           if (!m) throw new Error(`--at: court:serials like 9:10,15, got "${part}"`);
           items.push({
             ...(await roomFor(m[1])),

@@ -42,6 +42,7 @@ import { isSafeAttachmentName } from '../attachment-safety.js';
 import { noteConnectionDrop } from '../automation-pause.js';
 import { ASSISTANT_HAS_OWN_NUMBER, ASSISTANT_NAME, TIMEZONE } from '../config.js';
 import { readEnvFile } from '../env.js';
+import { chatRefusesMessages, drainQueue } from './wa-send-errors.js';
 import { log } from '../log.js';
 import { idTag } from '../log-redact.js';
 import { registerChannelAdapter } from './channel-registry.js';
@@ -1150,16 +1151,19 @@ registerChannelAdapter('whatsapp', {
       flushing = true;
       try {
         log.info('Flushing outgoing message queue', { count: outgoingQueue.length });
-        while (outgoingQueue.length > 0) {
-          const item = outgoingQueue.shift()!;
-          const payload: { text: string; mentions?: string[] } = { text: item.text };
-          if (item.mentions && item.mentions.length > 0) payload.mentions = item.mentions;
-          const sent = await safeSend(item.jid, payload);
-          if (sent?.key?.id && sent.message) {
-            cacheSentMessage(sent.key.id, sent.message);
-          }
-          await clearChatAfterReply(item.jid, sent);
-        }
+        await drainQueue(
+          outgoingQueue,
+          async (item) => {
+            const payload: { text: string; mentions?: string[] } = { text: item.text };
+            if (item.mentions && item.mentions.length > 0) payload.mentions = item.mentions;
+            const sent = await safeSend(item.jid, payload);
+            if (sent?.key?.id && sent.message) {
+              cacheSentMessage(sent.key.id, sent.message);
+            }
+            await clearChatAfterReply(item.jid, sent);
+          },
+          (item, err) => log.warn('Not delivered: this chat refuses our messages', { jid: idTag(item.jid), err }),
+        );
       } finally {
         flushing = false;
       }
@@ -1230,6 +1234,13 @@ registerChannelAdapter('whatsapp', {
         await clearChatAfterReply(jid, sent);
         return sent?.key?.id ?? undefined;
       } catch (err) {
+        if (chatRefusesMessages(err)) {
+          log.warn('Not delivered: this chat refuses our messages (removed from the group, or only admins can write)', {
+            jid: idTag(jid),
+            err,
+          });
+          return undefined;
+        }
         outgoingQueue.push({ jid, text, mentions });
         log.warn('Failed to send, message queued', { jid: idTag(jid), err, queueSize: outgoingQueue.length });
         return undefined;

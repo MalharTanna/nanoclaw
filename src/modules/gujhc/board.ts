@@ -83,3 +83,35 @@ export function istBoardDate(now: Date): string {
   const d = new Date(now.getTime() + 330 * 60_000).toISOString();
   return `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}`;
 }
+
+/** "RTV J, MJSJ" typed in chat: one code per judge, no space before the J. */
+export const joinJudgeCodes = (s: string) => s.replace(/\b([A-Za-z]{2,6})\.?\s+J\b\.?/gi, '$1J');
+
+/**
+ * The court a judge sits in now, by the short code advocates use ("RTVJ",
+ * "MJS J", "AS") or initials of a name the board prints in full ("BDK").
+ * Throws when it fits no court or more than one: never guess a court.
+ */
+export function courtOfJudge(rows: BoardRow[], code: string): string {
+  const letters = (s: string) => s.toUpperCase().replace(/[^A-Z]/g, '');
+  const want = letters(code);
+  const fits = rows.filter((r) =>
+    r.coram.split(',').some((part) => {
+      const words = part
+        .trim()
+        .split(/[\s.]+/)
+        .filter(Boolean);
+      const name = letters(part);
+      if (!name || name === 'J' || name === 'ACJ' || name === 'CJ') return false;
+      const aliases = words.length > 1 ? [name, words.map((w) => letters(w)[0] ?? '').join('')] : [name];
+      return aliases.some((a) => a.length > 1 && (a === want || `${a}J` === want));
+    }),
+  );
+  const show = (list: BoardRow[]) => list.map((r) => `Court ${r.court} (${r.coram})`).join(', ');
+  if (fits.length === 1) return fits[0].court;
+  if (fits.length > 1)
+    throw new Error(
+      `"${code}" is on more than one bench today: ${show(fits)}. Ask which one, or use the court number.`,
+    );
+  throw new Error(`No bench on the board matches "${code}". Benches now: ${show(rows)}.`);
+}

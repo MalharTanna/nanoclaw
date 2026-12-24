@@ -4,10 +4,30 @@ import path from 'path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { listOf, parseBoard, type Board } from './board.js';
-import { benchFrom, findAdvocate, listKind, nameVariants, parseCauselist, partiesOf, purposeOf } from './causelist.js';
+import { courtOfJudge, joinJudgeCodes, listOf, parseBoard, type Board } from './board.js';
+import {
+  benchFrom,
+  findAdvocate,
+  listKind,
+  nameVariants,
+  parseCauselist,
+  partiesOf,
+  purposeOf,
+  similarNames,
+} from './causelist.js';
 import { noticesMessage, parseNotices } from './notices.js';
-import { evaluate, loadState, nextCourtDay, saveState, summary, tick, type Follow, type Watch } from './watch.js';
+import {
+  evaluate,
+  listMessage,
+  loadState,
+  nextCourtDay,
+  saveState,
+  summary,
+  tick,
+  withRetry,
+  type Follow,
+  type Watch,
+} from './watch.js';
 
 // ─────────────────────────────── A cause list in the PDF's real layout ───────────────────────────────
 
@@ -142,6 +162,37 @@ ${page(30, '5468', 'MJS,J', [
 ])}
 </doc></body></html>`;
 
+describe('judge codes', () => {
+  const rows = [
+    ['2', 'AS ,J,NMT,J'],
+    ['3', 'BHARGAV D. KARIA, J,HMP,J'],
+    ['1', 'MRP,ACJ,NSD,J'],
+    ['51', 'BHARGAV D. KARIA, J,NSD,J'],
+    ['15', 'MRM,J'],
+    ['22', 'MJS,J'],
+    ['24', 'RTV,J'],
+  ].map(([court, coram]) => ({ court, coram, sr: null, list: null, srText: '', details: '' }));
+
+  it('finds the court from the code an advocate types', () => {
+    for (const [code, court] of [
+      ['RTVJ', '24'],
+      ['rtv j', '24'],
+      ['MJSJ', '22'],
+      ['Mrmj', '15'],
+      ['AS J', '2'],
+      ['HMP', '3'],
+    ])
+      expect(courtOfJudge(rows, code), code).toBe(court);
+    expect(joinJudgeCodes('RTV J/24, MJSJ/54')).toBe('RTVJ/24, MJSJ/54');
+  });
+
+  it('never guesses: two benches or none is an error', () => {
+    expect(() => courtOfJudge(rows, 'NSDJ')).toThrow('more than one bench');
+    expect(() => courtOfJudge(rows, 'BDKJ')).toThrow('more than one bench');
+    expect(() => courtOfJudge(rows, 'XYZJ')).toThrow('No bench');
+  });
+});
+
 describe('complete cause list', () => {
   const list = parseCauselist(LIST);
 
@@ -173,6 +224,33 @@ describe('complete cause list', () => {
     expect(nameVariants(['Nishith P Acharya'])).toEqual(
       expect.arrayContaining(['NISHITH P ACHARYA', 'NISHIT P ACHARYA', 'N P ACHARYA', 'NISHITH ACHARYA']),
     );
+  });
+
+  it('finds the advocate without the middle initial, as people say the name', () => {
+    const want = findAdvocate(list, ['Nishith P Acharya']).map((h) => h.matter.caseNo);
+    for (const n of ['Nishith Acharya', 'Nishithbhai Acharya', 'nishith bhai acharya', 'Adv. Nishith Acharya'])
+      expect(
+        findAdvocate(list, [n]).map((h) => h.matter.caseNo),
+        n,
+      ).toEqual(expect.arrayContaining(want.slice(0, 2)));
+    expect(findAdvocate(list, ['Nishith Acharya'])[0].printed).toBe('NISHITH P ACHARYA');
+    expect(findAdvocate(list, ['Nishith K Acharya'])).toEqual([]); // another middle initial is another person
+  });
+
+  it('offers the names in the list instead of a bare "no matters"', () => {
+    expect(similarNames(list, ['Ramesh Acharya'])).toContain('NISHITH P ACHARYA');
+    expect(listMessage(['Ramesh Acharya'], '2026-12-24', list, [])).toContain('NISHITH P ACHARYA');
+  });
+
+  it('tries the High Court site again when a request drops', async () => {
+    let n = 0;
+    const flaky = async () => {
+      if (++n < 3) throw new Error('fetch failed');
+      return 'ok';
+    };
+    expect(await withRetry(flaky, 3, 0)).toBe('ok');
+    n = 0;
+    await expect(withRetry(flaky, 2, 0)).rejects.toThrow('fetch failed');
   });
 
   it('gives clean parties and purpose; lower-court lines and remarks stay out', () => {

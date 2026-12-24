@@ -31,6 +31,7 @@ import { fetchNotices, noticesMessage, type Notice } from './notices.js';
 import {
   fetchCompleteCauselistPdf,
   findAdvocate,
+  similarNames,
   parseCauselist,
   partiesOf,
   pdfWords,
@@ -455,8 +456,18 @@ export function listMessage(
   const created = list.createdAt
     ? `, published ${list.createdAt.slice(8, 10)}/${list.createdAt.slice(5, 7)} ${list.createdAt.slice(11, 16)}`
     : '';
-  if (hits.length === 0)
-    return `No matters for ${who} in the Gujarat High Court complete cause list for ${niceDate(isoDate)}${created}.`;
+  if (hits.length === 0) {
+    const similar = similarNames(list, names);
+    return (
+      `No matters for ${who} in the Gujarat High Court complete cause list for ${niceDate(isoDate)}${created}.` +
+      (similar.length
+        ? `\nThe list has these similar names: ${similar.join(', ')}. If one of them is right, tell me and I'll use it.`
+        : '')
+    );
+  }
+  // A first name and surname can fit two advocates (different middle initials): say so, don't mix them silently.
+  const printed = [...new Set(hits.map((h) => h.printed))];
+  const twoPeople = printed.length > 1 ? `\n\nNames as printed in the list: ${printed.join(', ')}.` : '';
   const lines = hits.map((h, i) => {
     const m = h.matter;
     const extra = m.connected.length ? ` (with ${m.connected.join(', ')})` : '';
@@ -465,7 +476,7 @@ export function listMessage(
     const list = m.list === 'DAILY' ? '' : ` (${m.list.replace('-', ' ').toLowerCase()})`;
     return `${i + 1}. Court ${m.room ?? m.court} - ${m.judge ?? m.coram} - Sr ${m.sr}${list} - ${m.caseNo}${extra}${m.district ? ` (${m.district})` : ''}\n   ${cut(partiesOf(m), 120)}${side}${purpose ? `\n   ${purpose}` : ''}`;
   });
-  return `${who}: ${hits.length} matter${hits.length === 1 ? '' : 's'} on ${niceDate(isoDate)}\n\n${lines.join('\n\n')}\n\nSource: Gujarat High Court complete cause list for ${list.listDate}${created}.`;
+  return `${who}: ${hits.length} matter${hits.length === 1 ? '' : 's'} on ${niceDate(isoDate)}\n\n${lines.join('\n\n')}${twoPeople}\n\nSource: Gujarat High Court complete cause list for ${list.listDate}${created}.`;
 }
 
 /** Make (or replace) the watch for a follow's day from the list's matters. */
@@ -599,11 +610,24 @@ export async function tick(deps: Partial<Deps> = {}, dataDir = DATA_DIR): Promis
 
 const cache = new Map<string, { at: number; list: ReturnType<typeof parseCauselist> }>();
 
+/** The portal drops a connection now and then; one failure must not become "I can't read it". */
+export async function withRetry<T>(fn: () => Promise<T>, tries = 3, waitMs = 2_000): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (i >= tries) throw err;
+      log.warn('High Court site: request failed, trying again', { attempt: i, err });
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+}
+
 /** A day's complete cause list, parsed. Null when it isn't published. Cached for 30 minutes. */
 export async function readCauselist(isoDate: string): Promise<ReturnType<typeof parseCauselist> | null> {
   const hit = cache.get(isoDate);
   if (hit && Date.now() - hit.at < 30 * 60_000) return hit.list;
-  const got = await fetchCompleteCauselistPdf(isoDate);
+  const got = await withRetry(() => fetchCompleteCauselistPdf(isoDate));
   if (!got) return null;
   const list = withRooms(parseCauselist(await pdfWords(got.pdf)), got.rooms);
   cache.set(isoDate, { at: Date.now(), list });

@@ -51,7 +51,25 @@ describe('shared install (tenant-locked)', () => {
     }
   });
 
-  it('limits ncl to tasks', () => {
+  it('runs every High Court command from a customer chat (the real registry and dispatcher)', async () => {
+    await import('./cli/resources/index.js');
+    const { listCommands } = await import('./cli/registry.js');
+    const { dispatch } = await import('./cli/dispatch.js');
+    const hc = listCommands().filter((c) => c.resource === 'hc');
+    expect(hc.map((c) => c.name)).toEqual(
+      expect.arrayContaining(['hc-causelist', 'hc-board', 'hc-watch', 'hc-follow', 'hc-notices', 'hc-watch-notices']),
+    );
+    const ctx = { caller: 'agent' as const, agentGroupId: 'ag-1', sessionId: 's-1', messagingGroupId: 'mg-1' };
+    for (const c of hc) {
+      // --help goes through the same permission check, without reaching the High Court site.
+      const res = await dispatch({ id: c.name, command: c.name, args: { help: true } }, ctx);
+      expect(res, c.name).toMatchObject({ ok: true });
+    }
+    const denied = await dispatch({ id: 'x', command: 'groups-list', args: {} }, ctx);
+    expect(denied).toMatchObject({ ok: false });
+  });
+
+  it('limits ncl to the customer resources', () => {
     expect(cmd('tasks-create', 'tasks', 'open').decide({ actor: agent, payload: {} }).effect).toBe('allow');
     expect(cmd('groups-update', 'groups', 'approval').decide({ actor: agent, payload: {} }).effect).toBe('deny');
     expect(cmd('members-add', 'members', 'approval').decide({ actor: agent, payload: {} }).effect).toBe('deny');

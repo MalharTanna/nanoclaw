@@ -6,7 +6,9 @@
  * request. So on these installs, from the container path:
  *
  * - create_agent, install_packages and add_mcp_server are denied outright;
- * - `ncl` is limited to `tasks` (reminders and scheduled messages);
+ * - `ncl` is limited to TENANT_CHAT_RESOURCES (reminders, court lookups,
+ *   client matters, the Gujarat High Court list and board); every resource the
+ *   customer instructions tell the assistant to use must be in it;
  * - the /cost and /upload-trace chat commands are dropped.
  *
  * The operator still changes a tenant's setup from the host (ncl over the
@@ -15,7 +17,7 @@
 import { installMode } from './install-mode.js';
 
 /** ncl resources a tenant's agent may use from chat. */
-export const TENANT_CHAT_RESOURCES: ReadonlySet<string> = new Set(['tasks', 'court', 'matters']);
+export const TENANT_CHAT_RESOURCES: ReadonlySet<string> = new Set(['tasks', 'court', 'matters', 'hc']);
 
 /** Admin chat commands customers never get on a shared install. */
 export const TENANT_BLOCKED_COMMANDS: ReadonlySet<string> = new Set(['/cost', '/upload-trace']);
